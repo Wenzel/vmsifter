@@ -263,6 +263,30 @@ static bool setup_parent(uint32_t domid, char *perfcts, char *init_regs_override
 }
 
 /*
+ * Pages of the fork that setup_memory() populated. Every other page must stay
+ * unpopulated: the EPT fault on first access is part of the result, and the one on
+ * 0xa000 is how an incomplete instruction is detected.
+ */
+static addr_t populated_gfns[128];
+static unsigned int nr_populated_gfns;
+
+static bool is_populated(addr_t addr)
+{
+    for ( unsigned int i = 0; i < nr_populated_gfns; i++ )
+        if ( populated_gfns[i] == addr >> 12 )
+            return true;
+
+    return false;
+}
+
+static void mark_populated(addr_t addr)
+{
+    // a page that doesn't fit is only treated as unpopulated
+    if ( !is_populated(addr) && nr_populated_gfns < sizeof(populated_gfns)/sizeof(populated_gfns[0]) )
+        populated_gfns[nr_populated_gfns++] = addr >> 12;
+}
+
+/*
  * Trigger full dedup of the underlying pages
  */
 static inline void page_dedup(vmi_instance_t vmi, addr_t addr, vmi_mem_access_t perm)
@@ -271,6 +295,7 @@ static inline void page_dedup(vmi_instance_t vmi, addr_t addr, vmi_mem_access_t 
     vmi_read_8_pa(vmi, addr, &tmp);
     vmi_write_8_pa(vmi, addr, &tmp);
     vmi_set_mem_event(vmi, addr>>12, perm, 0);
+    mark_populated(addr);
 }
 
 static void setup_memory(vmi_instance_t vmi)
@@ -299,6 +324,7 @@ static void setup_memory(vmi_instance_t vmi)
             uint8_t canary[] = { [0 ... 0x1000] = 0x41 };
             vmi_write_pa(vmi, i << 12, 0x1000, &canary, NULL);
             vmi_set_mem_event(vmi, i, VMI_MEMACCESS_X, 0);
+            mark_populated(i << 12);
             if ( vmi_get_page_mode(vmi, 0) != VMI_PM_NONE )
             {
                 populate_pagetable_pages(vmi, start_regs.x86.cr3, i<<12);
@@ -385,12 +411,12 @@ static event_response_t exit_cb(vmi_instance_t vmi, vmi_event_t *event)
         for ( unsigned i=0; i<NUMBER_OF_PERF_COUNTERS; i++ )
             result_msg->perfct[i] = perfct_msrs[i].value - conf->perfct_init_value[i];
 
-        ACCESS_CONTEXT(ctx,
-            .translate_mechanism = event->page_mode == VMI_PM_NONE ? VMI_TM_NONE : VMI_TM_PROCESS_DTB,
-            .addr = event->x86_regs->rsp,
-            .pt = event->x86_regs->cr3);
-        // the instruction may have moved rsp somewhere unmapped: don't send the value of the previous instruction
-        if ( VMI_FAILURE == vmi_read_64(vmi, &ctx, &result_msg->stack_value) )
+        // The instruction may have moved rsp anywhere. Reading a page populates it in the fork, and
+        // it would then stop faulting for all the following instructions: only read our own pages.
+        // Like setup_memory(), rely on the guest being identity mapped.
+        addr_t rsp = event->x86_regs->rsp;
+        if ( !is_populated(rsp) || !is_populated(rsp + sizeof(result_msg->stack_value) - 1) ||
+             VMI_FAILURE == vmi_read_64_pa(vmi, rsp, &result_msg->stack_value) )
             result_msg->stack_value = 0;
 
         // send message
