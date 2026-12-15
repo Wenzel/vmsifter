@@ -2,7 +2,7 @@
 
 VMSifter requires a custom Xen build with patches that enable high-speed, high-precision CPU instruction fuzzing within forked VMs. Standard Xen VM forking (`xc_memshr_fork()`) provides basic copy-on-write cloning, but lacks the performance, determinism, and observability needed for instruction-level fuzzing.
 
-There are **8 patches** targeting three components: Xen hypervisor (5), LibVMI (1), and XTF (1), plus a shared domctl extension.
+There are **9 patches** targeting three components: Xen (7), LibVMI (1), and XTF (1). The Xen patches apply on top of **Xen 4.22.1**.
 
 ## Performance Counter Access
 
@@ -44,9 +44,9 @@ Extends LibVMI's `vmexit_event_t` to expose 7 of the new fields (GLA, interrupti
 
 ## Deterministic CPU State
 
-### FPU pre-load (xen-vmx-Load-FPU-state-before-entering)
+### FPU pre-load (no longer a patch)
 
-Forces FPU state to be loaded before VM entry by calling `vmx_fpu_dirty_intercept()` in `vmx_vmenter_helper()`. Standard Xen uses lazy FPU loading (deferred until the first FPU instruction), which introduces non-deterministic state across instruction executions.
+Instruction results must not depend on whether the FPU state happens to be loaded. Up to Xen 4.18 this needed a patch forcing the FPU state to be loaded before VM entry. Xen 4.22 removed lazy FPU support for VMX guests, so the state is always loaded eagerly and the patch (formerly `0002`) was dropped.
 
 ### Full exception capture (xen-Capture-all-exceptions-as-vmexits)
 

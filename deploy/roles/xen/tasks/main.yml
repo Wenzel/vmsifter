@@ -9,7 +9,7 @@
   block:
   - name: Upload Xen deb artifact
     ansible.builtin.copy:
-      src: "files/xen-upstream-4.18.0.deb"
+      src: "files/xen-upstream-4.22.1.deb"
       dest: /tmp/xen.deb
 
   - name: Install deb package

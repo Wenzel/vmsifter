@@ -48,8 +48,11 @@ bool fork_vm(uint32_t domid, uint32_t *forkdomid, uint16_t pinned_cpu)
     create.max_maptrack_frames = LIBXL_MAX_MAPTRACK_FRAMES_DEFAULT;
     create.grant_opts = 2;
 
-    if ( xc_domain_create(xc, forkdomid, &create) )
+    // since Xen 4.22, DOMID_ANY is the only way to request an automatic domid
+    uint32_t newdomid = DOMID_ANY;
+    if ( xc_domain_create(xc, &newdomid, &create) )
         return false;
+    *forkdomid = newdomid;
 
     if ( xc_memshr_fork(xc, domid, *forkdomid, true, true) )
     {

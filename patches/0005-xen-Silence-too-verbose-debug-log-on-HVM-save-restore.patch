@@ -1,20 +1,17 @@
-From b113580958a00d5a30309b3a12c45428656597ad Mon Sep 17 00:00:00 2001
-Message-Id: <b113580958a00d5a30309b3a12c45428656597ad.1701823233.git.tamas.lengyel@intel.com>
-In-Reply-To: <52e8608e646cb6e14a679d351203b344d635bfd3.1701823233.git.tamas.lengyel@intel.com>
-References: <52e8608e646cb6e14a679d351203b344d635bfd3.1701823233.git.tamas.lengyel@intel.com>
+From 91770c2600e19ec593c8c5fc8ba7ecdb4eccc10a Mon Sep 17 00:00:00 2001
 From: Tamas K Lengyel <tamas.lengyel@intel.com>
 Date: Wed, 18 Oct 2023 14:57:45 +0000
-Subject: [PATCH 5/8] Silence too verbose debug log on HVM save/restore
+Subject: [PATCH] Silence too verbose debug log on HVM save/restore
 
 ---
  xen/arch/x86/hvm/save.c | 12 ++++++------
  1 file changed, 6 insertions(+), 6 deletions(-)
 
 diff --git a/xen/arch/x86/hvm/save.c b/xen/arch/x86/hvm/save.c
-index 79713cd6ca..d28d1d4cf9 100644
+index f300c8ac2a..3d367d42ec 100644
 --- a/xen/arch/x86/hvm/save.c
 +++ b/xen/arch/x86/hvm/save.c
-@@ -234,8 +234,8 @@ int hvm_save(struct domain *d, hvm_domain_context_t *h)
+@@ -240,8 +240,8 @@ int hvm_save(struct domain *d, hvm_domain_context_t *h)
  
              for_each_vcpu ( d, v )
              {
@@ -25,7 +22,7 @@ index 79713cd6ca..d28d1d4cf9 100644
                  if ( handler(v, h) != 0 )
                  {
                      printk(XENLOG_G_ERR
-@@ -248,8 +248,8 @@ int hvm_save(struct domain *d, hvm_domain_context_t *h)
+@@ -254,8 +254,8 @@ int hvm_save(struct domain *d, hvm_domain_context_t *h)
          }
          else
          {
@@ -36,17 +33,14 @@ index 79713cd6ca..d28d1d4cf9 100644
              if ( handler(d->vcpu[0], h) != 0 )
              {
                  printk(XENLOG_G_ERR
-@@ -325,8 +325,8 @@ int hvm_load(struct domain *d, hvm_domain_context_t *h)
-         }
- 
-         /* Load the entry */
--        printk(XENLOG_G_INFO "HVM%d restore: %s %"PRIu16"\n", d->domain_id,
--               hvm_sr_handlers[desc->typecode].name, desc->instance);
-+        //printk(XENLOG_G_INFO "HVM%d restore: %s %"PRIu16"\n", d->domain_id,
-+        //       hvm_sr_handlers[desc->typecode].name, desc->instance);
-         rc = handler(d, h);
-         if ( rc )
+@@ -360,8 +360,8 @@ int hvm_load(struct domain *d, bool real, hvm_domain_context_t *h)
+         if ( real )
          {
--- 
-2.34.1
-
+             /* Load the entry */
+-            printk(XENLOG_G_INFO "HVM restore %pd: %s %"PRIu16"\n", d,
+-                   name, desc->instance);
++            //printk(XENLOG_G_INFO "HVM restore %pd: %s %"PRIu16"\n", d,
++            //       name, desc->instance);
+             rc = load(d, h);
+         }
+         else
