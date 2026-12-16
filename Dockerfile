@@ -1,7 +1,7 @@
 # Copyright (C) 2022 Intel Corporation
 # SPDX-License-Identifier: MIT
 
-ARG BASEIMAGE=pypy:3.11-7-slim-bookworm
+ARG BASEIMAGE=pypy:3.12-8.1.1-slim-bookworm
 ARG BUILD_ID=""
 FROM ${BASEIMAGE} AS vmsifter-deps
 LABEL build=${BUILD_ID}
@@ -16,7 +16,7 @@ apt-get update
 apt-get -y upgrade
 apt-get install -y --no-install-recommends \
   git build-essential meson ninja-build \
-  python3 python3-dev python3-setuptools \
+  python3 python3-dev python3-setuptools python3-venv \
   iasl uuid-dev libncurses-dev \
   pkg-config libglib2.0-dev libpixman-1-dev \
   libyajl-dev flex bison ninja-build curl cmake libjson-c-dev \
@@ -56,8 +56,8 @@ WORKDIR /code/xen
 
 RUN --mount=type=cache,target=/root/.ccache <<EOF
 set -e
-# python 3.13 lacks distutils
-pip install wheel setuptools
+# build with Debian's Python: QEMU's build system doesn't support the latest PyPy
+export PATH="/usr/bin:$PATH"
 make distclean
 patch -p1 < ../patches/0001-xen-x86-Make-XEN_DOMCTL_get_vcpu_msrs-more-configura.patch
 patch -p1 < ../patches/0003-xen-x86-monitor-report-extra-vmexit-information.patch
@@ -116,7 +116,7 @@ ninja -C build install
 EOF
 
 FROM ${BASEIMAGE} AS python-base
-ARG POETRY_VERSION="2.1.1"
+ARG POETRY_VERSION="2.5.3"
 
 COPY --from=vmsifter-xtf-builder /code/xtf-install/code/xtf/  /code/xtf/
 COPY --from=vmsifter-xen-builder /code/xen-install/ /code/xen-install/
@@ -127,7 +127,7 @@ RUN <<EOF
 set -e
 apt-get update && apt-get install --no-install-recommends -y \
   build-essential rsync curl sudo dmidecode libyajl-dev \
-  libjson-c-dev libglib2.0-dev libpixman-1-dev
+  python3 python3-venv libjson-c-dev libglib2.0-dev libpixman-1-dev
 rsync -au /code/xen-install/ /
 rsync -au /code/libvmi-install/ /usr/local/
 # cleanup
@@ -171,13 +171,25 @@ ENV PYTHONPATH="/code:$PYTHONPATH"
 # install poetry - respects $POETRY_VERSION & $POETRY_HOME
 # The --mount will mount the buildx cache directory to where
 # Poetry and Pip store their cache so that they can re-use it
-RUN --mount=type=cache,target=/root/.cache,sharing=locked \
-    curl -sSL https://install.python-poetry.org | python -
+# Use Debian's Python: Poetry depends on cryptography, which often has no wheel for
+# the latest PyPy and would need a Rust toolchain. VMSifter itself is installed in
+# $VIRTUAL_ENV and runs on the base image's Python.
+RUN --mount=type=cache,target=/root/.cache,sharing=locked <<EOF
+set -e
+curl -sSL https://install.python-poetry.org | /usr/bin/python3 -
+"$POETRY_HOME/venv/bin/python" -m pip install poetry-plugin-export==1.10.2
+EOF
 
 COPY ./poetry.lock ./pyproject.toml ./
 # install runtime deps
-RUN --mount=type=cache,target=/root/.cache,sharing=locked \
-  poetry install --only=main --no-root
+# Use pip: for a PyPy environment, "poetry install" selects the wheels that are compatible
+# with the Python running Poetry, and would install CPython extensions
+RUN --mount=type=cache,target=/root/.cache,sharing=locked <<EOF
+set -e
+poetry export --only=main --output=/tmp/requirements.txt
+pip install --no-deps --require-hashes --requirement /tmp/requirements.txt
+rm /tmp/requirements.txt
+EOF
 COPY ./vmsifter ./vmsifter
 # install app
 RUN --mount=type=cache,target=/root/.cache,sharing=locked \
@@ -221,7 +233,7 @@ RUN <<EOF
 set -e
 poetry build -f wheel
 python3 -m pip install --no-cache-dir dist/*.whl
-python3 -m pip install --no-cache-dir pdbpp==0.10.3
+python3 -m pip install --no-cache-dir pdbpp==0.12.1
 EOF
 
 ENTRYPOINT ["vmsifter"]
