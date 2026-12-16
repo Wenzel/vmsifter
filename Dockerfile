@@ -61,7 +61,9 @@ export PATH="/usr/bin:$PATH"
 make distclean
 patch -p1 < ../patches/0001-xen-x86-Make-XEN_DOMCTL_get_vcpu_msrs-more-configura.patch
 patch -p1 < ../patches/0003-xen-x86-monitor-report-extra-vmexit-information.patch
-./configure --disable-xen --disable-docs  --disable-stubdom --disable-pvshim --enable-githttp
+# QEMU's TCG plugins are unused and don't build under "make -e" (VPATH gets overridden)
+./configure --disable-xen --disable-docs  --disable-stubdom --disable-pvshim --enable-githttp \
+  --with-extra-qemuu-configure-args="--disable-plugins"
 # https://bugzilla.redhat.com/show_bug.cgi?id=2217084
 # append "-Wno-declaration-after-statement" flag to python and pygrub Makefile CFLAGS
 sed -i '/^PY_CFLAGS\s*=/ s/$/ -Wno-declaration-after-statement/' tools/python/Makefile tools/pygrub/Makefile
