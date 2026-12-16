@@ -114,7 +114,7 @@ class Worker(ProtectedContextManager):
                         new_insn = gen.send(result)
                     except StopIteration:
                         if result:
-                            csvlog.log(result.final)  # type: ignore[unreachable]
+                            csvlog.log(result.final)
                         break
 
                     if len(new_insn) > self._cache_dyna_insn_buf_size:
@@ -128,8 +128,7 @@ class Worker(ProtectedContextManager):
                     # previous execution result has been processed by fuzzer
                     # check for final and log
                     if result:
-                        # mypy issue: https://github.com/python/mypy/issues/8721
-                        csvlog.log(result.final)  # type: ignore[unreachable]
+                        csvlog.log(result.final)
                     # print current insn
                     if not index % self._cache_dyna_refresh_frequency:
                         cur_end = datetime.now()

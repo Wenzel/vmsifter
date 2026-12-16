@@ -135,6 +135,17 @@ Default:
 [i for i in range(0x40, 0x50)]
 ```
 
+These are the REX prefixes. They only count as prefixes when `exec_mode` is `64`.
+
+:::{note}
+With the default `max_prefix_count = 0`, the tunnel fuzzer skips every instruction that starts with a prefix, so 64-bit runs don't explore REX instructions.
+
+To explore them, set `VMSIFTER_X86.PREFIX_64=[]`: REX bytes are then treated like any other byte, and the other prefixes are still skipped.
+Raising `max_prefix_count` also allows them, along with all the prefixes listed in `prefix`.
+
+Before the update to `dynaconf` 3.3, this list was ignored by mistake and REX instructions were always explored.
+:::
+
 #### `exec_mode`
 
 Desired x86 execution mode.

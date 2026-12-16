@@ -108,7 +108,6 @@ settings.injector_mode = InjectorType[settings.injector_mode]
 
 def dump_config(directory: Path):
     """Dump current configuration in workdir config file"""
-    global settings
     # generate a dict with all the keys for the current environment
     config = settings.to_dict()
     # dump to a file, format is infered by file extension
