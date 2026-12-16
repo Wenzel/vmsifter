@@ -277,7 +277,9 @@ class AbstractInsnGenerator(ABC):
             self.insn_length = len(buffer)
             # fill if needed
             fill_size = settings.insn_buf_size - self.insn_length
-            self.insn_buffer.extend(bytearray(fill_size))
+            # PyPy refuses to resize a buffer used by another instance's view, even by 0 bytes
+            if fill_size != 0:
+                self.insn_buffer.extend(bytearray(fill_size))
         # validate length
         if self.insn_length < min_len:
             raise ValueError(f"insn_length < settings.min_prefix_count + 1 ({min_len})")
