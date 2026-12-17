@@ -1,6 +1,6 @@
 # VMSifter in Rust
 
-Rust version of VMSifter. It drives the same C injector (`src/main.c`) and writes
+Rust version of VMSifter. It drives the same C injector (`injector/main.c`) and writes
 the same files as the Python version, with its fuzzers: `TUNNEL`, `RANDOM`, `CSV` and `DRIZZLER`.
 
 ## Build and test

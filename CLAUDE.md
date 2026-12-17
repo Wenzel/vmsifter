@@ -80,7 +80,7 @@ xdg-open build/html/index.html
 VMSifter is split into two layers:
 
 - **Python layer** (`vmsifter/`): Orchestration, fuzzing logic, result collection, configuration.
-- **C layer** (`src/main.c`, `src/forkvm.c`, `src/vmi.c`): Low-level VM interaction via LibVMI and Xen hypercalls, instruction injection into guest memory, performance counter readout.
+- **C layer** (`injector/main.c`, `injector/forkvm.c`, `injector/vmi.c`): Low-level VM interaction via LibVMI and Xen hypercalls, instruction injection into guest memory, performance counter readout.
 
 The two layers communicate over a **Unix domain socket** (`AF_UNIX`, `SOCK_STREAM`) with a tight synchronous loop: Python sends raw instruction bytes, C injects them into the VM, catches the VMEXIT, collects metrics, and sends back a fixed-size `InjectorResultMessage` (264 bytes).
 
@@ -104,7 +104,7 @@ Each worker logs to `{workdir}/worker_{id}.log` and returns `WorkerStats` on com
 - **Once per process** (thread-safe lock): creates a "parent" XTF test VM via the C injector's `--setup` mode. The parent initializes registers with canary values (`0x1100 + offset`) via a magic CPUID leaf (`0x13371337`) and configures performance counters.
 - **Per worker**: forks the parent VM using `xc_memshr_fork()` (lightweight COW clone), pins the fork to a specific PCPU, spawns the C injector subprocess in `--socket` mode.
 
-**C Injector** (`src/main.c`):
+**C Injector** (`injector/main.c`):
 - Connects to the Unix socket
 - Sets up guest memory: deduplicates critical pages (IDT, GDT, stack, code), configures EPT permissions
 - Event loop: on each VMEXIT, reads perf counters via `xc_vcpu_get_msrs()`, captures all GP registers + CR2, sends `InjectorResultMessage`, receives next instruction, writes it to guest memory at `0xa000 - insn_size`, resets registers to canary state, resumes with `VMI_EVENT_RESPONSE_RESET_FORK_STATE`
@@ -179,7 +179,7 @@ Settings are managed via `vmsifter/config/settings.toml` using Dynaconf. Key set
 
 ### File Structure
 
-- `src/`: C injector code — VM interaction, instruction injection, perf counter collection
+- `injector/`: C injector code — VM interaction, instruction injection, perf counter collection
   - `main.c`: Core logic (setup, event handlers, instruction injection loop)
   - `forkvm.c`: VM forking via `xc_memshr_fork()`
   - `vmi.c`: LibVMI initialization wrapper

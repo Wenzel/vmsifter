@@ -107,7 +107,7 @@ rsync -au /code/libvmi-install/ /usr/local/
 EOF
 
 # setup injector
-COPY ./src/ /code/src/
+COPY ./injector/ /code/injector/
 COPY ./meson.build /code/meson.build
 WORKDIR /code
 RUN <<EOF

@@ -8,7 +8,7 @@ use std::array;
 
 pub const NB_PERFCT: usize = 7;
 pub const NB_REGS: usize = 18;
-/// Size of `struct InjectorResultMessage` (src/main.c).
+/// Size of `struct InjectorResultMessage` (injector/main.c).
 pub const MSG_SIZE: usize = 256;
 
 pub const REG_NAMES: [&str; NB_REGS] = [

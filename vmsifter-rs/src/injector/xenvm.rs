@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Xen backend: one parent XTF VM for the run, and per worker a C injector
-//! process (src/main.c) that forks the parent and executes our instructions in the fork.
+//! process (injector/main.c) that forks the parent and executes our instructions in the fork.
 
 use std::fs;
 use std::io::{self, Read, Write};

@@ -1,7 +1,7 @@
 // Copyright (C) 2022 Intel Corporation
 // SPDX-License-Identifier: MIT
 
-//! Stands in for the C injector (src/main.c) in integration tests: same command
+//! Stands in for the C injector (injector/main.c) in integration tests: same command
 //! line, same socket protocol, a model instead of a VM.
 //!
 //! `--setup`: succeeds, or fails when DUMMY_INJECTOR_FAIL_SETUP is set.

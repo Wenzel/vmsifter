@@ -236,7 +236,7 @@ The only reason to add a hypervisor injector is to reach CPU models the existing
 
 ### The C injector needs refactoring for multi-hypervisor support
 
-The current C injector (`src/main.c`) is deeply Xen-specific. To support KVM, the injector layer needs to be split:
+The current C injector (`injector/main.c`) is deeply Xen-specific. To support KVM, the injector layer needs to be split:
 
 - **Common**: instruction injection logic, register canary management, result message format, socket protocol
 - **Xen-specific**: `xc_memshr_fork()`, Xen domctl MSR access, XTF guest setup

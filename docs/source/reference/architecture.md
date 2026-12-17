@@ -42,7 +42,7 @@ Interface between VMSifter and virtualization platforms.
 - **Once per process** (protected by a thread-safe lock): creates a "parent" XTF test VM via the C injector's `--setup` mode. The parent VM initializes registers with canary values (`0x1100 + register_offset`) through a magic CPUID leaf (`0x13371337`) and configures performance counters.
 - **Per worker**: forks the parent VM using `xc_memshr_fork()` (lightweight copy-on-write clone), pins the fork to a specific PCPU via `xl vcpu-pin`, and spawns the C injector subprocess in `--socket` mode.
 
-#### C Injector (`src/main.c`, `src/forkvm.c`, `src/vmi.c`)
+#### C Injector (`injector/main.c`, `injector/forkvm.c`, `injector/vmi.c`)
 
 The C injector is the low-level component that directly interacts with the VM:
 

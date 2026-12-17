@@ -5,8 +5,6 @@ autom4te.cache/
 /Makefile.in
 /aclocal.m4
 /.env
-/src/.deps/
-/src/.dirstamp
 /stamp-h1
 /missing
 /install-sh
@@ -15,7 +13,6 @@ autom4te.cache/
 /compile
 /Makefile
 # build output
-/injector
 
 # Python template
 # Byte-compiled / optimized / DLL files
