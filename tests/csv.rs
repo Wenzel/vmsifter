@@ -102,6 +102,15 @@ fn bad_input_fails_the_run() {
     fs::write(&input, "length\r\n1\r\n").unwrap();
     let no_column = replay(&dir.join("c"), &input, &[]);
     assert!(String::from_utf8_lossy(&no_column.stderr).contains("no insn column"));
+
+    fs::write(&input, "insn\r\n90\r\n").unwrap();
+    let no_prefix = replay(
+        &dir.join("d"),
+        &input,
+        &["--prefix", "[]", "--min-prefix-count", "1", "--max-prefix-count", "1"],
+    );
+    let stderr = String::from_utf8_lossy(&no_prefix.stderr);
+    assert!(stderr.contains("prefixes asked for, none in the list"), "{stderr}");
     fs::remove_dir_all(dir).unwrap();
 }
 

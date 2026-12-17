@@ -185,6 +185,9 @@ impl Csv {
         if cfg.min_prefix_count != 0 && cfg.min_prefix_count > cfg.max_prefix_count {
             return Err(io::Error::other("MIN_PREFIX_COUNT is greater than MAX_PREFIX_COUNT"));
         }
+        if cfg.min_prefix_count != 0 && cfg.prefix.0.is_empty() {
+            return Err(io::Error::other("CSV: prefixes asked for, none in the list"));
+        }
         let mut lines = BufReader::new(File::open(path).map_err(named)?).lines();
         let header = lines.next().transpose().map_err(named)?.unwrap_or_default();
         let column = |name: &str| {
