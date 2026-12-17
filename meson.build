@@ -15,10 +15,10 @@ add_project_arguments('-D_FORTIFY_SOURCE=2', language: 'c')
 add_project_link_arguments('-Wl,-z,relro,-z,now', language: 'c')
 
 executable('injector',
-           'src/main.c',
-           'src/private.c',
-           'src/forkvm.c',
-           'src/signal.c',
-           'src/vmi.c',
+           'injector/main.c',
+           'injector/private.c',
+           'injector/forkvm.c',
+           'injector/signal.c',
+           'injector/vmi.c',
            dependencies : [ libxc, libxl, libvmi ],
            install : true)

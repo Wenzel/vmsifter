@@ -87,7 +87,7 @@ Creates a new XTF test at `tests/vmsifter/` that serves as the parent VM for for
 | 3 | Enable SYSCALL/SYSRET (EFER, MSR_STAR, MSR_LSTAR, MSR_CSTAR, SYSENTER MSRs) |
 | 4 | Enable FPU emulation (CR0.EM) |
 
-The injector's CPUID event handler (`cpuid_cb` in `main.c`) intercepts these requests and configures the VM accordingly. After setup, the parent VM is ready to be forked.
+The injector's CPUID event handler (`cpuid_cb` in `injector/main.c`) intercepts these requests and configures the VM accordingly. After setup, the parent VM is ready to be forked.
 
 ## Applying the Patches
 

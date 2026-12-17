@@ -1,59 +1,77 @@
 # Architecture
 
-VMSifter uses a two-tier architecture: a **Python layer** for orchestration, fuzzing logic, and result collection, and a **C layer** for low-level VM interaction, instruction injection, and performance counter readout. The two layers communicate over a Unix domain socket.
+VMSifter uses a two-tier architecture: a **Rust crate** (`src/`) for orchestration, fuzzing logic, and result collection, and a **C injector** (`injector/`) for low-level VM interaction, instruction injection, and performance counter readout. The two layers communicate over Unix domain sockets, one per worker.
 
 ## Components
 
-### SifterExecutor
+### Orchestrator
 
-**File:** `vmsifter/executor.py`
+**File:** `src/main.rs`
 
-The main orchestrator. Responsibilities:
+`run()` is the main orchestrator. Responsibilities:
 
-1. Creates a Unix domain socket and a `ProcessPoolExecutor`
-2. Queries Xen for available physical CPUs (PCPUs), excluding those allocated to Dom0 and optionally filtering SMT siblings
-3. Instantiates the selected fuzzer and partitions its search space across available PCPUs
-4. For each PCPU: creates an injector, accepts its socket connection, creates a Worker, and submits it to the process pool
-5. On worker completion: deallocates injector + worker, returns PCPU to the available pool, logs statistics
+1. Parses the configuration (`src/config.rs`), creates the workdir, writes `config.txt` (the settings, with the seed of the run) and `cpuinfo`
+2. Installs a SIGINT/SIGTERM handler setting a stop flag the workers check
+3. Creates the injector backend (`injector::backend()`); with Xen, this reads the CPU topology. The parent VM is created with the first injector, once the fuzzers have been checked
+4. Asks the backend for the slots workers can run on (`Backend::slots()`): with Xen, the available physical CPUs (PCPUs), one per core of the configured type (`core_type`), excluding the cores Dom0 runs on
+5. Creates one injector per slot (`Backend::injector()`), one after the other
+6. Spawns one worker thread per injector, each creating its own fuzzer (`fuzzer::new(cfg, seed, id, nb_workers)`), which takes its share of the search space
+7. On completion: prints the statistics of each worker. The injectors are dropped with their worker thread, the backend after them: forks, then the parent VM, are destroyed on every path out, CTRL-C and errors included
+
+The `CSV` fuzzer always runs with one worker: a file is replayed once, in order.
 
 ### Worker
 
-**File:** `vmsifter/worker.py`
+**File:** `src/worker.rs`
 
-Runs the per-CPU instruction execution loop in a subprocess. Core loop (`handle_client()`):
+Runs the per-CPU instruction execution loop in a thread. Core loop (`worker::run()`):
 
-1. Receive `InjectorResultMessage` from C injector via socket
-2. Convert to a `FuzzerExecResult` subclass (Interrupted / NMI / EPT / Other)
-3. Feed result to fuzzer generator via `gen.send(result)`, receiving the next instruction
-4. If the result is "final" (not a retry), log it to CSV
-5. Send instruction bytes to injector via socket
-6. Repeat until the fuzzer raises `StopIteration`
+1. Get the instruction to run from the fuzzer (`Fuzzer::current()`); `None` ends the loop
+2. Send it to the injector and receive the result (`Injector::exec()`), an `ExecResult`
+3. Feed the result to the fuzzer (`Fuzzer::feedback()`), which logs it to CSV if it is "final" (not a retry) and moves to the next instruction
+4. Repeat until the fuzzer is done, the injector closes the communication, `max_insn` executions are reached or the stop flag is set
 
-Each worker logs to `{workdir}/worker_{id}.log` and returns `WorkerStats` on completion containing instruction count, exit reason distribution, and execution speed.
+Each worker logs to `{workdir}/worker_{id}.log` (search range, current instruction and speed every `refresh_frequency` executions, final statistics) and returns `worker::Stats` on completion containing execution count, `exit-type` distribution, and execution speed.
 
 ### Injectors
 
-**File:** `vmsifter/injector/`
+**File:** `src/injector/`
 
-Interface between VMSifter and virtualization platforms.
+Interface between VMSifter and execution backends (`src/injector/mod.rs`):
 
-#### XenVMInjector (`xenvm.py`)
+- `Backend`: what the injectors of a run share. Created once, dropped after the last injector.
+- `Injector`: runs instructions for one worker (`exec(insn) -> ExecResult`).
 
-- **Once per process** (protected by a thread-safe lock): creates a "parent" XTF test VM via the C injector's `--setup` mode. The parent VM initializes registers with canary values (`0x1100 + register_offset`) through a magic CPUID leaf (`0x13371337`) and configures performance counters.
-- **Per worker**: forks the parent VM using `xc_memshr_fork()` (lightweight copy-on-write clone), pins the fork to a specific PCPU via `xl vcpu-pin`, and spawns the C injector subprocess in `--socket` mode.
+Every backend expresses its results as the VMEXIT the Xen injector would report.
 
-#### C Injector (`src/main.c`, `src/forkvm.c`, `src/vmi.c`)
+#### XenVm (`xenvm.rs`)
+
+- **Once per run** (with the first injector): saves the output of `dmidecode` to the workdir, copies the XTF test VM configuration (`{xtf_path}/tests/vmsifter/test-{xl_config}-vmsifter.cfg`) to `{workdir}/parent_vm.cfg` with a VM name unique to the run, creates the "parent" VM paused (`xl create -p`), and runs the C injector's `--setup` mode on it. The parent VM configures performance counters and CPU features through a magic CPUID leaf (`0x13371337`), and has its registers initialized with canary values (`0x1100 + register_offset`). The parent VM is destroyed (`xl destroy`) when the backend is dropped.
+- **Per worker** (`SocketInjector`): listens on `{workdir}/injector_{pcpu}.sock`, spawns the C injector with `--socket`, `--domid`, `--insn-buf-size`, `--pin-cpu` and `--mtf` (`--drizzler` instead for the Drizzler fuzzer), and waits up to 30 seconds for it to connect, or until the run is stopped. The C injector forks the parent VM using `xc_memshr_fork()` (lightweight copy-on-write clone) and pins the fork to the PCPU via `xl vcpu-pin`.
+- **Shutdown**: dropping the injector closes the socket; the C injector then destroys its fork VM and exits. If it is still running after 5 seconds it gets SIGTERM, on which it destroys its fork VM as well, and SIGKILL 5 seconds later, which may leave the fork VM behind. C injectors run in their own process group, so that CTRL-C in the terminal reaches `vmsifter` only.
+
+`xl create`, `xl domid`, `xl destroy`, `xenpm`, `dmidecode` and the injector's `--setup` are run through `sudo`.
+
+#### Disasm (`disasm.rs`)
+
+Decodes instructions with [iced-x86](https://github.com/icedland/iced) instead of executing them, and reports what the Xen injector would for an instruction without side effect: an EPT execute fault for an incomplete instruction, `#UD` for an invalid one, a monitor trap after the instruction otherwise. No VM and no C injector are involved; one slot per job.
+
+An invalid instruction ending the buffer is reported as incomplete, where a CPU raises `#UD`.
+
+#### C Injector (`injector/main.c`, `injector/forkvm.c`, `injector/vmi.c`)
 
 The C injector is the low-level component that directly interacts with the VM:
 
 - **`main.c`**: Core logic including parent VM setup (`setup_parent()`), guest memory preparation (`setup_memory()`), VMEXIT event handler (`exit_cb()`), and the instruction injection loop
-- **`forkvm.c`**: VM forking via `xc_memshr_fork()` — creates new HVM domains with HAP and memory sharing
+- **`forkvm.c`**: VM forking via `xc_memshr_fork()` — creates new HVM domains with HAP and memory sharing, and pins them to a PCPU
 - **`vmi.c`**: LibVMI initialization wrapper
+
+With `--mtf`, the fork is single-stepped (monitor trap flag): an instruction that completes without any other event exits with reason 37.
 
 On each VMEXIT, the C injector:
 1. Reads performance counters via `xc_vcpu_get_msrs()`
-2. Captures all general-purpose registers and CR2
-3. Sends the `InjectorResultMessage` (264-byte struct) to the Python worker via socket
+2. Captures all general-purpose registers and CR2, and the value at the top of the guest stack
+3. Sends the `InjectorResultMessage` (256-byte struct) to the worker via socket
 4. Receives the next instruction bytes
 5. Writes the instruction to guest memory at address `0xa000 - insn_size`
 6. Resets registers to canary state
@@ -61,69 +79,76 @@ On each VMEXIT, the C injector:
 
 ### Fuzzers
 
-**File:** `vmsifter/fuzzer/`
+**File:** `src/fuzzer.rs`, `src/fuzzer/`
 
-All fuzzers implement `AbstractInsnGenerator` and use Python generators (yield/send pattern), allowing the next instruction to depend on the previous execution result.
+All fuzzers implement the `Fuzzer` trait: `current()` gives the instruction to run, `feedback()` takes its result, allowing the next instruction to depend on the previous execution result. There is one instance per worker, created by `fuzzer::new()`.
 
-#### TunnelFuzzer (`tunnel.py`)
+#### Tunnel (`fuzzer/tunnel.rs`)
 
 The primary fuzzing algorithm. Systematically explores the x86 instruction space byte-by-byte using a "marker" index:
 
-- Maintains a position (`marker_idx`) in the instruction byte sequence
+- Maintains a position (`marker`) in the instruction byte sequence: the byte being incremented
 - **EPT execute fault** = instruction incomplete, needs more bytes
-- **Valid instruction** = check for shortest encoding via backwards search (shorten until EPT fault)
+- **Complete instruction** = if it ends with a zero byte and the CPU reports another length, check for shortest encoding via backwards search (shorten until EPT fault)
 - **Interrupted** = retry same instruction
-- Nibble-skipping optimization: after ~10 similar results, skip chunks of the search space
-- **Partitionable** by first-byte range for parallelism across workers
+- Nibble-skipping optimization: after 10 similar results (same exit reason and detail, same length), skip chunks of the search space
+- With `min_prefix_count` / `max_prefix_count`, only instructions starting with that many prefix bytes are searched
+- **Partitioned** by first-byte range for parallelism across workers (`tunnel::partition()`)
 
-#### RandomFuzzer (`random.py`)
+#### Random (`fuzzer.rs`)
 
-Generates random instruction bytes: random length (1 to `insn_buf_size`) filled with `os.urandom()`.
+Generates random instruction bytes: random length (1 to `insn_buf_size`) filled with random bytes, from a generator seeded with the seed of the run and the worker number. A run is reproducible with `--seed`.
 
-#### CsvFuzzer (`csv.py`)
+#### Csv (`fuzzer.rs`)
 
-Replays instructions from CSV files for differential testing. Supports prefix variation generation and baseline comparison (`csv_log_diff_only`).
+Replays the `insn` column of a CSV file (`-e <file>`), in the order of the file, for differential testing. Supports prefix variation generation (`min_prefix_count`, `max_prefix_count`), extra trailing bytes (`extra_byte`) and baseline comparison (`csv_log_diff_only`: only the results whose `exit-type` or `reg-delta` differ from the file are logged).
 
-#### DrizzlerFuzzer (`drizzler.py`)
+#### Drizzler (`fuzzer/drizzler.rs`)
 
-A specification-aware multi-instruction fuzzer. Where the Tunnel fuzzer generates and executes **one instruction at a time**, Drizzler generates **sequences of multiple instructions** assembled together and executed as a single test case in the VM. This approach is similar to Google's [SiliFuzz](https://arxiv.org/abs/2110.11519) project, which also runs multi-instruction sequences on real CPUs to find hardware issues — though SiliFuzz generates tests by fuzzing a CPU emulator (Unicorn) and compares end state against the emulator's prediction, while Drizzler uses direct specification-aware mutation and detects anomalies through VMEXIT behavior and register/performance counter deltas.
+A specification-aware multi-instruction fuzzer. Where the Tunnel fuzzer generates and executes **one instruction at a time**, Drizzler generates **sequences of multiple instructions** assembled together and executed as a single test case in the VM. This approach is similar to Google's [SiliFuzz](https://arxiv.org/abs/2110.11519) project, which also runs multi-instruction sequences on real CPUs to find hardware issues — though SiliFuzz generates tests by fuzzing a CPU emulator (Unicorn) and compares end state against the emulator's prediction, while Drizzler uses direct specification-aware generation and detects anomalies through VMEXIT behavior and register/performance counter deltas.
 
 The multi-instruction approach can find issues that single-instruction testing misses: pipeline interactions, state dependencies between instructions, and behavior that only manifests under specific microarchitectural conditions.
 
-**Architecture:**
+It is only built with the `drizzler` cargo feature (default), which builds the [Keystone](https://www.keystone-engine.org/) assembler from source.
 
-The fuzzer is built from several cooperating classes:
+**Test generation:**
 
-- **`X86Spec`**: Models the x86 ISA subset used for test generation. Defines register sets across all widths (8/16/32/64-bit, excluding RSP/RBP to avoid corrupting the stack), legacy and REX prefixes, and 6 instruction groups for random background instruction generation: arithmetic (add/sub), data movement (mov), multiplication/division (div/mul), increment/decrement (inc/dec), nop variants, and cache flushing (clflush).
+- **Operands**: registers across all widths (8/16/32/64-bit, excluding RSP/RBP to avoid corrupting the stack), immediates, register-memory references (`WORD PTR [reg + offset]`), and direct memory references (`[0xb000 + offset]`). Operand combinations are restricted to valid ones per bitwidth, and to what can be encoded (e.g., avoiding REX + high-byte register conflicts). Memory operands target the 0xB000 region, which the C injector maps with read/write permissions when the `--drizzler` flag is set.
 
-- **`Operand`**: Represents an operand specification with toggleable types — registers, immediates, register-memory references (`WORD PTR [reg + offset]`), and direct memory references (`[0xb000 + offset]`). Generates random concrete operands respecting bitwidth constraints and x86 encoding rules (e.g., avoiding REX + high-byte register conflicts). Memory operands target the 0xB000 region, which the C injector maps with read/write permissions when the `--drizzler` flag is set.
+- **Background instructions**: 6 instruction groups: arithmetic (add/sub), data movement (mov), multiplication/division (div/mul), increment/decrement (inc/dec), nop variants, and cache flushing (clflush).
 
-- **`Instruction`**: Pairs a mnemonic with two operands and a prefix list. Builds valid operand combinations per bitwidth to avoid impossible encodings. Generates concrete assembly strings via `getCanonical()`, single-prefix variants via `getSinglePrefixTests()`, and randomly chained prefix variants via `getChainedPrefixTest()`. Supports a custom preparation callback (e.g., `prepareMOVSB` sets up RSI, RDI, RCX before a `movsb`).
+- **Target instructions**: `lzcnt` (with register and memory operands across 16/32/64-bit widths) and `movsb` (preceded by instructions that initialize RCX, RDI, RSI). They are defined in the `TARGETS` table.
 
-- **`Driver`**: The test generation engine. Initialized with a random seed, it:
-  1. Builds an **injection pool** from target instructions (and their prefix variants, in aggressive mode)
-  2. Generates 0–512 random **background instructions** from the instruction groups
-  3. For each target instruction, emits a **test set**: one base test (no prefix) + single-prefix variants + randomly chained prefix variants (up to `maxTestsPerUnit=12` per target)
+- **Prefixes**: data size (`0x66`), `repne`, `rep`, and every REX prefix: 19 in total.
+
+For each seed, the fuzzer:
+1. Builds an **injection pool** from the target instructions (and, in aggressive mode, their single-prefix and randomly chained prefix variants, up to 160 entries)
+2. Generates 0–512 random **background instructions** from the instruction groups
+3. For each target instruction, emits a **test set**: one base test (no prefix) + one test per prefix
 
 **Test execution cycle:**
 
-Each test in a test set is run through 6 variations — 2 phases × 3 injection modes:
+A test is the background instructions followed by one target instruction. Each test in a test set is run through 6 variations — 2 phases × 3 injection modes:
 
 1. **Base phase** (no injection): the background instructions + target instruction, without randomly injected variants
-2. **Injection phase**: same, but target instruction variants from the injection pool are randomly inserted among the background instructions (1% chance per position, up to 6 injections)
+2. **Injection phase**: same, but target instructions from the injection pool are randomly inserted among the background instructions (1% chance per position, up to 6 injections per seed)
 
 Each phase runs in 3 modes:
 - **Plain** (type 0): instructions as-is
 - **Serialized** (type 1): `lfence` after each instruction
 - **Flushed** (type 2): `clflush` for memory operands
 
-The assembly string is converted to machine code using the [Keystone](https://www.keystone-engine.org/) assembler engine. A custom `fix_db_and_assemble()` handler splits out raw prefix bytes (`db 0xNN`) that Keystone cannot assemble directly, assembles the remaining instructions, and stitches the result back together.
+That is 240 executions per seed: 2 targets × 20 tests × 6 variations.
 
-**Target instructions** are defined in `DrizzlerFuzzer.setup()`. Currently configured: `lzcnt` (with register and memory operands across 16/32/64-bit widths) and `movsb` (with a preparation function that initializes RSI, RDI, RCX).
+The assembly string is converted to machine code using Keystone. Raw prefix bytes (`db 0xNN`) that Keystone cannot assemble directly are split out, the remaining instructions assembled, and the result stitched back together.
 
-**C-side support:** When the `--drizzler` flag is passed to the C injector, it maps additional guest memory pages (0xB000–0x1FFFF) with read/write permissions and fills them with canary bytes (0x41). This supports Drizzler's memory operands which reference `[0xb000 + offset]`.
+A test that does not fit in the instruction buffer (`insn_buf_size`) ends the worker; if it is the first one, the run fails at startup.
 
-**Not partitionable** across workers (unlike Tunnel). Test generation is deterministic for a given seed, controlled by `num_seeds`.
+Each CSV row gets `drizzler:<seed>.<test set>.<test>.<phase>.<mode>` and `assembler_count:<statements>` added to its `misc` column.
+
+**C-side support:** When the `--drizzler` flag is passed to the C injector, it maps additional guest memory pages (0xB000–0x1FFFF) with read/write permissions and fills them with canary bytes (0x41). This supports Drizzler's memory operands which reference `[0xb000 + offset]`. Single-stepping (`--mtf`) is not enabled: a test runs whole, until an event exits to the hypervisor.
+
+**Not partitioned** across workers (unlike Tunnel): every worker runs the same tests. Test generation is deterministic for a given seed (`--drizzler-seed`, by default the seed of the run); `--drizzler-num-seeds` runs the tests of several seeds.
 
 ## Guest Memory Layout and Setup
 
@@ -137,8 +162,8 @@ The following guest physical address ranges are relevant to VMSifter's operation
 |-----------|------|---------|-----------------|
 | `0x0000–0x0FFF` | 4 KB | Null page (guard) | No access (`RWX` denied) |
 | `0x1000–0x1FFF` | 4 KB | Low memory (not explicitly managed) | — |
-| `0x2000–0x9FFF` | 32 KB | Code region (8 pages) | Read-only (write + execute denied) |
-| `0x9FE1–0x9FFF` | up to 15 B | Instruction injection zone (within code page 9) | Same as code region |
+| `0x2000–0x9FFF` | 32 KB | Code region (8 pages) | Execute-only (read + write denied) |
+| `0x9FF1–0x9FFF` | up to 15 B | Instruction injection zone with the default `insn_buf_size` (within code page 9) | Same as code region |
 | `0xA000` | — | Boundary address: instructions are written *backwards* from here | — |
 | `0xB000–0x1FFFF` | 84 KB | Drizzler data pages (only in drizzler mode) | Read+Write (execute denied) |
 | IDT base (runtime) | 4 KB | Interrupt Descriptor Table | Read-only (write + execute denied) |
@@ -150,15 +175,15 @@ The IDT, GDT, and stack addresses are not hardcoded — the C injector reads the
 
 ### EPT Permission Scheme
 
-EPT (Extended Page Tables) permissions control what the guest can do with each physical page. VMSifter restricts permissions to generate precise VMEXITs:
+EPT (Extended Page Tables) permissions control what the guest can do with each physical page. VMSifter restricts permissions to generate precise VMEXITs. The `VMI_MEMACCESS_*` value given for a page lists the accesses that cause an EPT violation:
 
-- **Code pages (0x2000–0x9FFF)**: `VMI_MEMACCESS_RW` — execute is allowed, but writes cause an EPT violation. This protects the code region where instructions are injected.
+- **Code pages (0x2000–0x9FFF)**: `VMI_MEMACCESS_RW` — execute is allowed, but reads and writes cause an EPT violation. This protects the code region where instructions are injected.
 - **IDT/GDT pages**: `VMI_MEMACCESS_WX` — read is allowed, but writes and executes cause EPT violations.
 - **Stack page**: `VMI_MEMACCESS_X` — read and write allowed, execute causes an EPT violation.
 - **Null page (0x0)**: `VMI_MEMACCESS_RWX` — all access denied, acting as a null pointer guard.
 - **Drizzler data pages (0xB000–0x1FFFF)**: `VMI_MEMACCESS_X` — read and write allowed, execute denied. Filled with `0x41` canary bytes.
 
-The key insight is that EPT execute faults on the code region signal that an instruction fetch crossed the `0xA000` boundary — meaning the instruction encoding was incomplete and needed more bytes. The Tunnel fuzzer relies on this to distinguish complete from incomplete instructions.
+The key insight is that an EPT execute fault signals that an instruction fetch crossed the `0xA000` boundary, into a page that is not executable — meaning the instruction encoding was incomplete and needed more bytes. The Tunnel fuzzer relies on this to distinguish complete from incomplete instructions.
 
 ### Page Deduplication
 
@@ -175,7 +200,7 @@ This ensures the fork has its own copies of pages that will be modified during f
 
 ### Pagetable Deduplication
 
-In addition to data pages, the C injector deduplicates all guest pagetable pages that map the working address range (0x1000–0x9FFF and the stack). This is critical because x86 processors set Access (A) and Dirty (D) bits in pagetable entries on memory access, which would trigger unwanted EPT violations on shared pages.
+In addition to data pages, the C injector deduplicates all guest pagetable pages that map the working address range (0x1000–0x9FFF and the stack, plus the Drizzler data pages in drizzler mode). This is critical because x86 processors set Access (A) and Dirty (D) bits in pagetable entries on memory access, which would trigger unwanted EPT violations on shared pages.
 
 The `populate_pagetable_pages()` function walks the guest pagetable hierarchy for each relevant virtual address and deduplicates every level:
 
@@ -209,23 +234,25 @@ Guest Physical Memory (code page 9):
 
 For a 3-byte instruction, it is written at `0x9FFD–0x9FFF` and RIP is set to `0x9FFD`. If the CPU attempts to fetch beyond `0x9FFF` (e.g., because it decoded a prefix and needs more bytes), the fetch crosses into page `0xA000` and triggers an EPT execute violation — signaling that the instruction encoding was incomplete.
 
+A buffer larger than a page (Drizzler tests) starts in the code pages below page 9.
+
 ### Register Initialization (Canary Values)
 
 Before each instruction executes, all registers are reset to deterministic "canary" values. This allows VMSifter to detect which registers an instruction modified by comparing post-execution values against the known baseline.
 
 | Register | Canary Value | | Register | Canary Value |
 |----------|-------------|---|----------|-------------|
-| RIP | Set to instruction address | | R8 | `0x1108` |
-| RAX | `0x1101` | | R9 | `0x1109` |
-| RBX | `0x1102` | | R10 | `0x110A` |
-| RCX | `0x1103` | | R11 | `0x110B` |
-| RDX | `0x1104` | | R12 | `0x110C` |
-| RSI | `0x1105` | | R13 | `0x110D` |
-| RDI | `0x1106` | | R14 | `0x110E` |
-| RSP | `0x1107` | | R15 | `0x110F` |
+| RIP | Set to instruction address | | R8 | `0x1109` |
+| RAX | `0x1101` | | R9 | `0x110A` |
+| RBX | `0x1102` | | R10 | `0x110B` |
+| RCX | `0x1103` | | R11 | `0x110C` |
+| RDX | `0x1104` | | R12 | `0x110D` |
+| RSI | `0x1105` | | R13 | `0x110E` |
+| RDI | `0x1106` | | R14 | `0x110F` |
+| RSP | `0x1107` | | R15 | `0x1110` |
 | RBP | `0x1108` | | CR2 | `0x1111` |
 
-The formula is `0x1100 + enum_index`, where the enum order is: RIP(0), RAX(1), RBX(2), RCX(3), RDX(4), RSI(5), RDI(6), RSP(7), RBP(8), R8(9), ..., R15(16), CR2(17). RIP is special-cased: it is set to `0xA000 - insn_size` rather than a canary. Custom initial values can be provided via the `--regs-init-value` flag.
+The formula is `0x1100 + enum_index`, where the enum order is: RIP(0), RAX(1), RBX(2), RCX(3), RDX(4), RSI(5), RDI(6), RSP(7), RBP(8), R8(9), ..., R15(16), CR2(17). RIP is special-cased: it is set to `0xA000 - insn_size` rather than a canary. The C injector's setup mode accepts other initial values with its `--regs-init-value` flag; `vmsifter` does not pass it.
 
 After each instruction executes and VMEXITs, the fork's state is reset to the parent snapshot (`VMI_EVENT_RESPONSE_RESET_FORK_STATE`), undoing any memory or register modifications the instruction caused. The C injector then overwrites registers with the canary values and writes the next instruction to memory before resuming.
 
@@ -268,12 +295,13 @@ After subleaf 0, the injector pauses the VM, unsets HVM parameters (Xenstore, IO
 
 ## Socket Protocol
 
-The Python worker and C injector communicate over a Unix domain socket (`AF_UNIX`, `SOCK_STREAM`) in a synchronous request-response loop:
+Each worker and its C injector communicate over a Unix domain socket (`AF_UNIX`, `SOCK_SEQPACKET`: one read is one whole message), `{workdir}/injector_{pcpu}.sock`, in a synchronous request-response loop. The worker listens, the injector connects.
 
 ```{mermaid}
 sequenceDiagram
-    participant W as Worker (Python)
+    participant W as Worker (Rust)
     participant I as Injector (C)
+    I->>W: send(InjectorResultMessage) of the injector's setup, discarded
     W->>I: send(instruction bytes)
     Note right of I: Inject into VM at 0xA000
     Note right of I: VM executes, VMEXITs
@@ -281,12 +309,14 @@ sequenceDiagram
     I->>W: send(InjectorResultMessage)
     Note left of W: Process result, advance fuzzer
     W->>I: send(next instruction)
-    Note over W,I: ...repeat until StopIteration...
+    Note over W,I: ...repeat until the fuzzer is done...
+    W->>I: close the socket
+    Note right of I: Destroy the fork VM, exit
 ```
 
 **Message sizes:**
 - Instruction: 1-15 bytes (configurable via `insn_buf_size`)
-- Result: 264-byte `InjectorResultMessage` struct
+- Result: 256-byte `InjectorResultMessage` struct (packed, little-endian), parsed by `ExecResult::from_bytes()` in `src/result.rs`
 
 ### InjectorResultMessage Structure
 
@@ -307,42 +337,57 @@ sequenceDiagram
 
 ## Result Classification
 
-`FuzzerExecResult` hierarchy based on VMEXIT reason:
+`ExecResult` (`src/result.rs`) holds the fields of the message. Results are classified from the VMEXIT reason:
 
-- **Interrupted**: External interrupt received — retry same instruction
-- **NMI**: Includes interrupt type, page fault error code, CR2, stack value
-- **EPT**: EPT violation with R/W/X qualification (execute fault = incomplete instruction)
-- **Other**: All remaining VMX exit reasons (76 possible)
+- **Interrupted** (reason 1, `is_interrupted()`): External interrupt received — retry same instruction
+- **Exception or NMI** (reason 0): Includes interrupt type and vector, page fault error code, CR2, stack value. `is_invalid_opcode()` is true for `#UD`.
+- **EPT** (reason 48): EPT violation with R/W/X qualification (execute fault = incomplete instruction)
+- **Other**: All remaining VMX exit reasons, among which the monitor trap flag (reason 37) of an instruction that completed
 
-The factory method `FuzzerExecResult.factory_from_injector_message()` maps the C struct to the appropriate Python subclass.
+`type_str()`, `misc_str()` and `reg_delta_str()` give the `exit-type`, `misc` and `reg-delta` CSV columns. `kind()` is what the Tunnel fuzzer compares to tell similar results.
 
 ## Output Format
 
-`CSVOutput` (`vmsifter/output.py`) writes per-worker CSV files:
+`CsvOutput` (`src/output.rs`) writes per-worker CSV files:
 
 - `results_{id}.csv` — valid instructions
 - `invalid_instructions_{id}.csv` — invalid opcodes
 
-**Columns:** `insn` (hex-encoded bytes), `length`, `exit-type`, `misc` (cpu_len, insn_info, stack value, page fault EC), `pfct1`-`pfct7` (performance counter deltas), `reg-delta` (register changes from canary values).
+**Columns:** `insn` (hex-encoded bytes), `length`, `exit-type`, `misc` (cpu_len, insn_info, vectoring info, stack value, CR2, GLA), `pfct1`-`pfct7` (performance counter deltas), `reg-delta` (RIP, then the registers that changed from their canary value, in the order of the message).
+
+Examples of `exit-type`: `vmexit:37`, `vmexit:48 ept:x`, `vmexit:0 interrupt_type:hw_exc interrupt_vector:invalid_opcode`.
+
+The workdir also receives `worker_{id}.log` per worker, `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` and `parent_vm.cfg`.
+
+`csvdiff` (`src/bin/csvdiff.rs`) compares two results files row by row, ignoring the performance counters, the order of the registers in `reg-delta` and `insn_info` on I/O exits.
 
 ## Data Flow
 
 ```{mermaid}
 flowchart TD
-    E["SifterExecutor.run()"] --> SF["Select Fuzzer + Injector"]
-    E --> P["Partition search space across PCPUs"]
-    P --> |"for each PCPU"| INJ["XenVMInjector: create/reuse parent VM, fork (COW), pin to PCPU"]
-    INJ --> C["Spawn C injector (Unix socket)"]
-    INJ --> W["Worker (subprocess): send/recv loop"]
-    W --> F["fuzzer.gen() ↔ socket ↔ C injector ↔ VM fork"]
-    W --> CSV["CSVOutput logs results"]
-    E --> CL["Collect WorkerStats, cleanup (destroy forks, return PCPUs)"]
+    E["main: run()"] --> B["injector::backend(): XenVm reads the PCPUs of the host"]
+    B --> P["Backend::slots(): available PCPUs"]
+    P --> |"for each PCPU"| INJ["Backend::injector(): create the parent VM (first call), listen on injector_{pcpu}.sock"]
+    INJ --> C["Spawn C injector: connect, fork parent (COW), pin to PCPU"]
+    INJ --> W["Worker (thread): current / exec / feedback loop"]
+    W --> F["fuzzer::new(): share of the search space"]
+    W --> X["Fuzzer ↔ socket ↔ C injector ↔ VM fork"]
+    W --> CSV["CsvOutput logs results"]
+    E --> CL["Print worker::Stats, cleanup (destroy forks, then parent VM)"]
 ```
 
 ## CPU Allocation
 
-1. Query Xen via `xl info` for total CPUs
-2. Query `xl vcpu-list Domain-0` for Dom0-allocated CPUs
-3. Available = Total - Dom0
-4. If SMT disabled in config: filter out odd-numbered CPUs (keep physical cores only)
-5. Each VM fork is pinned to its assigned PCPU via `xl vcpu-pin --ignore-global-affinity-masks`
+Two threads of one core share its execution resources, and the P-cores and E-cores of a hybrid CPU are different microarchitectures: both would pollute the results. Xen is booted with `smt=0`, and a run uses one CPU per core, on one type of core.
+
+1. Query `xl info -n` for the topology: the core of each CPU, offline ones included
+2. Query `xl cpupool-list -c` for the online CPUs: with `smt=0`, the second thread of a core stays offline. Two CPUs online on one core is a fatal error: SMT is enabled
+3. Query `xl vcpu-list Domain-0` for the CPUs Dom0's VCPUs run on
+4. Tell the cores apart: on a hybrid CPU, the P-cores are the cores with two threads and the E-cores the ones with a single thread. Any other CPU only has P-cores
+5. Available = the online CPU of each core of the configured type (`core_type`, P-cores by default), without the cores Dom0 runs on
+6. The last `jobs` available CPUs are used, one worker each
+7. Each VM fork is pinned to its assigned PCPU by the C injector via `xl vcpu-pin --ignore-global-affinity-masks`
+
+A hybrid CPU whose hyperthreading is disabled in the firmware has one thread on every core: its E-cores are then taken for P-cores.
+
+Xen pins Dom0 on the first PCPUs (`dom0_vcpus_pin`), which are P-cores on a hybrid CPU. To leave every P-core to the workers, Dom0 is moved to E-cores after boot with `xl vcpu-pin`: the `xen` Ansible role installs `vmsifter-dom0-pin.service` for that (`xen_dom0_pcpus`).

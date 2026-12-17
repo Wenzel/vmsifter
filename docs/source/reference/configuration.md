@@ -1,116 +1,193 @@
 # Configuration
 
-VMSifter configuration can be updated via configuration files, environment variables and command line switches.
-
-The [Dynaconf](https://www.dynaconf.com/) framework is used behind the scenes for configuration management, so everything that you learn from Dynaconf’s documentation should also be applicable for VMSifter.
+Every VMSifter setting is a command line option and, with one exception (`--fuzzer-param`), an environment variable. `vmsifter --help` lists them.
 
 ## Configuration sources and precedence
 
-All configuration files are using the [`TOML`](https://toml.io/en/) format.
+From the lowest to the highest precedence:
 
-1. Default configuration file [`vmsifter/config/settings.toml`](https://github.com/intel/vmsifter/blob/main/vmsifter/config/settings.toml)
-2. Current directory `.secret.TOML`
-3. Command line arguments
-4. Configuration keys specified by environment variables prefixed by `VMSIFTER_`. (Ex: `VMSIFTER_DEBUG=TRUE`)
+1. Default value
+2. Environment variable prefixed by `VMSIFTER_`. (Ex: `VMSIFTER_DEBUG=TRUE`)
+3. Command line option
 
-## Keys
+No configuration file is read: `settings.toml` is not read.
+
+Nested names are written with a double underscore (`VMSIFTER_X86__EXEC_MODE`). The same names with dots (`VMSIFTER_X86.EXEC_MODE`) are also accepted, when the double underscore form is not set.
+
+Boolean variables:
+
+- `VMSIFTER_DEBUG`, `VMSIFTER_CSV_LOG_DIFF_ONLY` and `VMSIFTER_FUZZER__DRIZZLER__AGGRESSIVE` belong to options without a value (`--debug`). As variables they are off when empty or one of `0`, `false`, `no`, `off`, `n`, `f`, and on with any other value.
+- `--sse`, `--syscall` and `--fpu-emulation` take a value, `true` or `false`, on the command line (`--sse false`) and in their variable.
+
+The settings of a run, with its seed, are written to `config.txt` in the [workdir](#workdir).
+
+## Options
 
 ### `jobs`
 
-How many cores should VMSifter use to parallelize its execution.
+Option: `-j`, `--jobs` — Variable: `VMSIFTER_JOBS`
+
+How many workers VMSifter runs in parallel, at most. With the Xen injector, each worker needs an available PCPU: fewer workers run when fewer PCPUs are available. The `CSV` fuzzer always runs with one worker.
 
 Default: `1`
 
 ### `fuzzer_mode`
 
-Select which fuzzing mode to use.
+Option: `-m`, `--fuzzer-mode` — Variable: `VMSIFTER_FUZZER_MODE`
+
+Select which fuzzing mode to use. Case is ignored.
 
 Choices:
 - `RANDOM`: run random instructions
 - `TUNNEL`: sandsifter-style black-box instruction discovery
-- `CSV`: run instruction(s) from CSV file
-- `DRIZZLER`: experimental
+- `CSV`: run instruction(s) from CSV file, given with [`--fuzzer-param`](#fuzzer_param)
+- `DRIZZLER`: sequences of random instructions around the tested ones. Only in a build with the `drizzler` cargo feature (default).
 
 Default: `TUNNEL`
 
+### `injector_mode`
+
+Option: `-i`, `--injector-mode` — Variable: `VMSIFTER_INJECTOR_MODE`
+
+Select what executes the instructions. Case is ignored.
+
+Choices:
+- `XENVM`: forks of an XTF VM on Xen, through the C injector
+- `DISASM`: decode instead of executing; runs without Xen
+
+Default: `XENVM`
+
+### `fuzzer_param`
+
+Option: `-e`, `--fuzzer-param` — no variable
+
+Extra parameter for the fuzzer. `CSV` fuzzer: the file to replay (required).
+
 ### `refresh_frequency`
 
-Refresh rate for logging the fuzzing progress per `x` instructions.
+Option: `-r`, `--refresh-freq` — Variable: `VMSIFTER_REFRESH_FREQUENCY`
+
+Each worker logs its current instruction and its speed every `x` instructions.
+
+Default: `10000`
 
 ### `insn_buf_size`
 
-Size of the instruction buffer.
+Option: `--insn-buf-size` — Variable: `VMSIFTER_INSN_BUF_SIZE`
+
+Size of the instruction buffer: the maximum length of what is sent to the injector. The `DRIZZLER` fuzzer needs thousands of bytes.
 
 Default: `15`
 
 ### `min_prefix_count`
 
-Minimum amount of prefixes that should inserted by the fuzzer into the candidate instruction.
+Option: `--min-prefix-count` — Variable: `VMSIFTER_MIN_PREFIX_COUNT`
+
+Minimum amount of prefixes an instruction starts with.
+
+- `TUNNEL` fuzzer: only instructions with at least that many leading [prefixes](#prefix) are searched.
+- `CSV` fuzzer: when not `0`, each instruction also runs behind every sequence of `min_prefix_count` to `max_prefix_count` prefixes that fits in the buffer.
 
 Default: `0`
 
 ### `max_prefix_count`
 
-Maximum amount of prefixes that should be inserted by the fuzzer into the candidate instruction.
+Option: `--max-prefix-count` — Variable: `VMSIFTER_MAX_PREFIX_COUNT`
+
+Maximum amount of prefixes an instruction starts with (`TUNNEL` and `CSV` fuzzers).
 
 Default: `0`
-
-### `socket_name`
-
-Filename for the Unix socket used to communicate with the injector.
-
-Will be created inside the [workdir](#workdir).
-
-Default: `vmsifter_sock`
 
 ### `workdir`
 
-VMSifter's working directory containing runtime information and CSV files output.
+Option: `--workdir` — Variable: `VMSIFTER_WORKDIR`
 
-Default: `$PWD/workdir`
+VMSifter's working directory containing runtime information (logs, `config.txt`, the sockets `injector_{pcpu}.sock`) and CSV files output. Created if missing.
+
+Default: `workdir`, in the current directory (`/workdir` in the Docker image)
 
 ### `debug`
 
-Toggle debug output logging.
+Option: `-d`, `--debug` — Variable: `VMSIFTER_DEBUG`
 
-### `pdb`
+Toggle debug output logging: each worker logs every buffer sent and message received, and the C injector is run with `--debug`.
 
-Toggle post-mortem debugging upon an unhandled exception by invoking Python PDB.
+### `max_insn`
+
+Option: `--max-insn` — Variable: `VMSIFTER_MAX_INSN`
+
+Stop each worker after that many executions.
+
+Default: none, run until the fuzzer is done or the run is interrupted
+
+### `seed`
+
+Option: `--seed` — Variable: `VMSIFTER_SEED`
+
+Seed of the `RANDOM` fuzzer, and default seed of the `DRIZZLER` fuzzer.
+
+Default: random; logged at startup and stored in `config.txt`
 
 ### `csv_log_diff_only`
 
-Compare the registers state and log only their differences between the last and the current execution result.
+Option: `--csv-log-diff-only` — Variable: `VMSIFTER_CSV_LOG_DIFF_ONLY`
 
-Default: `0`
+`CSV` fuzzer: log only the results whose `exit-type` or `reg-delta` differ from the ones of the replayed file.
+
+Default: off
 
 ### `extra_byte`
 
-The number of extra byte(s) to add at the end of the generated instructions in the range `0x0 .. 0xff` sequentially. 
+Option: `--extra-byte` — Variable: `VMSIFTER_EXTRA_BYTE`
+
+`CSV` fuzzer: the number of extra byte(s) to add at the end of each instruction. The last one takes its values in the range `0x0 .. 0xff` sequentially, the others are zero.
 
 Default: `0`
 
-### `smt`
+### `ui`
 
-Whether _Simultaneous multithreading_ is enabled on the host. Used to exclude PCPU from the available pool allocation for injectors.
+Option: `--ui <auto|tui|plain>` — Variable: `VMSIFTER_UI`
+
+What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
+
+The logs and the results are the same in both.
+
+Default: `auto`
+
+### `core_type`
+
+Option: `--core-type <pcore|ecore>` — Variable: `VMSIFTER_CORE_TYPE`
+
+The type of core the workers run on. The P-cores and E-cores of a hybrid CPU are different microarchitectures, so a run uses one type. A CPU that is not hybrid only has P-cores.
+
+Workers get one PCPU per core: see [CPU allocation](architecture.md#cpu-allocation).
 
 :::{Note}
-Xen returns an "Invalid argument" when trying to pin an SMT PCPU to an injector VM.
-
-This is likely bug, so we must filter this in VMSifter.
+Xen has to boot with `smt=0`, so that nothing runs on the second thread of a core while an instruction executes on the first. VMSifter refuses to start when two threads of a core are online.
 :::
 
-Default: `false`
+Default: `pcore`
+
+### `completion_rate_precision`
+
+Option: `--completion-rate-precision` — Variable: `VMSIFTER_COMPLETION_RATE_PRECISION`
+
+`TUNNEL` fuzzer: number of leading instruction bytes the completion rate shown in the worker log is computed on, and its number of decimals. From `1` to `6`.
+
+Default: `4`
 
 ### `x86`
 
 #### `prefix`
 
-List of valid x86-32 prefixes to be used by the fuzzer.
+Option: `--prefix` — Variable: `VMSIFTER_X86__PREFIX`
+
+List of x86 prefix bytes used by the `TUNNEL` and `CSV` fuzzers, written as a list of decimal or `0x` hexadecimal bytes: `[0xf0, 102]`. The list is sorted.
 
 Default:
 
-```TOML
-prefix = [
+```
+[
     0xF0,  # lock
     0xF2,  # repne / bound
     0xF3,  # rep
@@ -125,30 +202,17 @@ prefix = [
 ]
 ```
 
-#### `prefix_64`
-
-List of valid x86-64 prefixes to be used by the fuzzer.
-
-Default:
-
-```python
-[i for i in range(0x40, 0x50)]
-```
-
-These are the REX prefixes. They only count as prefixes when `exec_mode` is `64`.
+The REX prefixes (`0x40`-`0x4f`) are not in the list, whatever the execution mode: a 64-bit tunnel run explores the instructions that start with one. There is no `x86.prefix_64` setting.
 
 :::{note}
-With the default `max_prefix_count = 0`, the tunnel fuzzer skips every instruction that starts with a prefix, so 64-bit runs don't explore REX instructions.
-
-To explore them, set `VMSIFTER_X86.PREFIX_64=[]`: REX bytes are then treated like any other byte, and the other prefixes are still skipped.
-Raising `max_prefix_count` also allows them, along with all the prefixes listed in `prefix`.
-
-Before the update to `dynaconf` 3.3, this list was ignored by mistake and REX instructions were always explored.
+The last Python version (with `dynaconf` 3.3) did add `x86.prefix_64` to the list in 64-bit mode, and so skipped REX instructions with the default `max_prefix_count = 0`. Earlier ones ignored that setting by mistake, which is the behaviour kept here. To skip REX instructions, add `0x40` to `0x4f` to `--prefix`.
 :::
 
 #### `exec_mode`
 
-Desired x86 execution mode.
+Option: `--exec-mode` — Variable: `VMSIFTER_X86__EXEC_MODE`
+
+Desired x86 execution mode: `32`, `32pae` or `64`.
 
 Default: `32`
 
@@ -156,23 +220,37 @@ Default: `32`
 
 #### `drizzler`
 
+##### `seed`
+
+Option: `--drizzler-seed` — Variable: `VMSIFTER_FUZZER__DRIZZLER__SEED`
+
+Seed of the tests.
+
+Default: the [seed](#seed) of the run
+
 ##### `num_seeds`
 
-TODO
+Option: `--drizzler-num-seeds` — Variable: `VMSIFTER_FUZZER__DRIZZLER__NUM_SEEDS`
+
+Run the tests of that many seeds. With more than one, the seeds are drawn from a generator initialized with the first one.
 
 Default: `1`
 
 ##### `injections`
 
-TODO
+Option: `--drizzler-injections` — Variable: `VMSIFTER_FUZZER__DRIZZLER__INJECTIONS`
+
+Accepted, and has no effect.
 
 Default: `300`
 
 ##### `aggressive`
 
-TODO
+Option: `--drizzler-aggressive` — Variable: `VMSIFTER_FUZZER__DRIZZLER__AGGRESSIVE`
 
-Default: `false`
+Also inject the tested instructions with their prefixes between the random instructions.
+
+Default: off
 
 ### `injector`
 
@@ -180,19 +258,31 @@ Default: `false`
 
 ##### `injector_path`
 
+Option: `--injector-path` — Variable: `VMSIFTER_INJECTOR__XENVM__INJECTOR_PATH`
+
 Path to the Xen injector.
 
-Default:
-
-```python
-shutil.which('injector')
-```
+Default: `injector`, searched in `PATH`
 
 ##### `xtf_path`
 
-Path to [`XTF`](https://xenbits.xenproject.org/docs/xtf/) framework with VMsifter patches applied and compiled.
+Option: `--xtf-path` — Variable: `VMSIFTER_INJECTOR__XENVM__XTF_PATH`
+
+Path to [`XTF`](https://xenbits.xenproject.org/docs/xtf/) framework with VMsifter patches applied and compiled. The configuration of the parent VM is read from `tests/vmsifter/test-<xl_config>-vmsifter.cfg` in it.
+
+Default: `./xtf` (`/code/xtf` in the Docker image)
+
+##### `xl.config`
+
+Option: `--xl-config` — Variable: `VMSIFTER_INJECTOR__XENVM__XL__CONFIG`
+
+XTF test VM flavor.
+
+Default: from the [execution mode](#exec_mode): `hvm32`, `hvm32pae` or `hvm64`
 
 ##### `perfcts`
+
+Option: `--perfcts` — Variable: `VMSIFTER_INJECTOR__XENVM__PERFCTS`
 
 Chose the value to be set for the 4 configurable performance counters. These values are CPU specific and should be set accordingly.
 Performance counters are automatically configured to freeze counting when in VMM or SMM modes and no PMI is enabled.
@@ -214,6 +304,8 @@ Default: `"0x043010e,0x04301c2,0x04307c1,0x44304a3"`
 
 ##### `sse`
 
+Option: `--sse <true|false>` — Variable: `VMSIFTER_INJECTOR__XENVM__SSE`
+
 Toggle to enable SSE and AVX instructions. Specificially enable the following control register bits:
 
 ```TOML
@@ -225,11 +317,15 @@ Default: `true`
 
 ##### `syscall`
 
+Option: `--syscall <true|false>` — Variable: `VMSIFTER_INJECTOR__XENVM__SYSCALL`
+
 Toggle to enable syscall instructions.
 
 Default: `true`
 
 ##### `fpu_emulation`
+
+Option: `--fpu-emulation <true|false>` — Variable: `VMSIFTER_INJECTOR__XENVM__FPU_EMULATION`
 
 Toggle to enable x87 FPU emulation. Specifically enable to set the following control register bit:
 

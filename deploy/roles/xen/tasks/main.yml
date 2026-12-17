@@ -55,7 +55,7 @@
     ansible.builtin.lineinfile:
       path: /etc/default/grub
       regexp: '^GRUB_CMDLINE_XEN_DEFAULT='
-      line: 'GRUB_CMDLINE_XEN_DEFAULT="console=vga dom0_mem=4096M hpet=legacy-replacement dom0_max_vcpus=8 dom0_vcpus_pin=1 ept=ad=0 iommu=no-sharept spec-ctrl=0 altp2m=1 xpti=0 loglvl=all guest_loglvl=all smt=0 vpmu=bts apicv=0 \"cpufreq=hwp:hdc=0;xen:performance,verbose\""'
+      line: 'GRUB_CMDLINE_XEN_DEFAULT="hap_1gb=false hap_2mb=false console=vga dom0_mem=4096M hpet=legacy-replacement dom0_max_vcpus=8 dom0_vcpus_pin=1 ept=ad=0 iommu=no-sharept spec-ctrl=0 altp2m=1 xpti=0 loglvl=all guest_loglvl=all smt=0 vpmu=bts apicv=0 \"cpufreq=hwp:hdc=0;xen:performance,verbose\""'
     become: true
 
   - name: Generate GRUB config
@@ -71,3 +71,55 @@
     become: true
     register: xen_info
     failed_when: xen_info.rc != 0
+
+  - name: Ensure SMT is disabled
+    ansible.builtin.assert:
+      that: xen_info.stdout is regex('threads_per_core\s*:\s*1\b')
+      fail_msg: "Xen runs with SMT enabled: VMSifter needs smt=0 on the Xen command line"
+
+- name: Pin Dom0 away from the cores VMSifter fuzzes on
+  when: xen_dom0_pcpus | length > 0
+  become: true
+  block:
+  - name: Install the Dom0 pinning unit
+    ansible.builtin.copy:
+      dest: /etc/systemd/system/vmsifter-dom0-pin.service
+      mode: "0644"
+      content: |
+        [Unit]
+        Description=Pin Dom0 away from the cores VMSifter fuzzes on
+        After=xen-init-dom0.service
+        ConditionPathExists=/proc/xen/capabilities
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        # Dom0 VCPU N on the Nth PCPU of the list
+        ExecStart=/bin/sh -c "n=0; for pcpu in {{ xen_dom0_pcpus | join(' ') }}; do /usr/local/sbin/xl vcpu-pin Domain-0 $$n $$pcpu || exit 1; n=$$((n + 1)); done"
+
+        [Install]
+        WantedBy=multi-user.target
+
+  - name: Enable the Dom0 pinning unit
+    ansible.builtin.systemd:
+      name: vmsifter-dom0-pin.service
+      enabled: true
+      state: restarted
+      daemon_reload: true
+
+- name: Leave Dom0 where Xen puts it
+  when: xen_dom0_pcpus | length == 0
+  become: true
+  block:
+  - name: Disable the Dom0 pinning unit
+    ansible.builtin.systemd:
+      name: vmsifter-dom0-pin.service
+      enabled: false
+    # no such unit on a host that never had the list set
+    failed_when: false
+
+  # Dom0 goes back to the PCPUs of dom0_vcpus_pin at the next boot
+  - name: Remove the Dom0 pinning unit
+    ansible.builtin.file:
+      path: /etc/systemd/system/vmsifter-dom0-pin.service
+      state: absent

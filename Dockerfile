@@ -1,7 +1,7 @@
 # Copyright (C) 2022 Intel Corporation
 # SPDX-License-Identifier: MIT
 
-ARG BASEIMAGE=pypy:3.12-8.1.1-slim-bookworm
+ARG BASEIMAGE=debian:bookworm-slim
 ARG BUILD_ID=""
 FROM ${BASEIMAGE} AS vmsifter-deps
 LABEL build=${BUILD_ID}
@@ -16,11 +16,12 @@ apt-get update
 apt-get -y upgrade
 apt-get install -y --no-install-recommends \
   git build-essential meson ninja-build \
-  python3 python3-dev python3-setuptools python3-venv \
+  python3 python3-dev python3-setuptools \
   iasl uuid-dev libncurses-dev \
   pkg-config libglib2.0-dev libpixman-1-dev \
   libyajl-dev flex bison ninja-build curl cmake libjson-c-dev \
-  rsync python3-pip sudo ccache dmidecode libgcc-11-dev
+  rsync sudo ccache dmidecode libgcc-11-dev \
+  ca-certificates python-dev-is-python3 python3-venv python3-pip
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 EOF
@@ -56,8 +57,6 @@ WORKDIR /code/xen
 
 RUN --mount=type=cache,target=/root/.ccache <<EOF
 set -e
-# build with Debian's Python: QEMU's build system doesn't support the latest PyPy
-export PATH="/usr/bin:$PATH"
 make distclean
 patch -p1 < ../patches/0001-xen-x86-Make-XEN_DOMCTL_get_vcpu_msrs-more-configura.patch
 patch -p1 < ../patches/0003-xen-x86-monitor-report-extra-vmexit-information.patch
@@ -107,7 +106,7 @@ rsync -au /code/libvmi-install/ /usr/local/
 EOF
 
 # setup injector
-COPY ./src/ /code/src/
+COPY ./injector/ /code/injector/
 COPY ./meson.build /code/meson.build
 WORKDIR /code
 RUN <<EOF
@@ -115,19 +114,41 @@ meson setup build
 ninja -C build install
 EOF
 
-FROM ${BASEIMAGE} AS python-base
-ARG POETRY_VERSION="2.5.3"
+FROM rust:1-bookworm AS vmsifter-builder
+LABEL build=${BUILD_ID}
+
+# keystone, the assembler of the Drizzler fuzzer, is built from source
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+  --mount=type=cache,target=/var/cache/apt,sharing=locked <<EOF
+set -e
+apt-get update
+apt-get install -y --no-install-recommends cmake g++ python3 python3-dev
+EOF
+
+WORKDIR /code
+COPY ./Cargo.toml ./Cargo.lock ./
+COPY ./src ./src
+# the target directory is a cache mount: the binaries have to leave it in the same step
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+  --mount=type=cache,target=/code/target,sharing=locked <<EOF
+set -e
+cargo build --release --locked --bin vmsifter --bin csvdiff
+cp target/release/vmsifter target/release/csvdiff /usr/local/bin/
+EOF
+
+FROM ${BASEIMAGE} AS vmsifter
+LABEL build=${BUILD_ID}
 
 COPY --from=vmsifter-xtf-builder /code/xtf-install/code/xtf/  /code/xtf/
-COPY --from=vmsifter-xen-builder /code/xen-install/ /code/xen-install/
-COPY --from=vmsifter-libvmi-builder /code/libvmi-install/ /code/libvmi-install/
 COPY --from=vmsifter-injector-builder /usr/local/bin/injector /usr/local/bin/injector
+COPY --from=vmsifter-builder /usr/local/bin/vmsifter /usr/local/bin/csvdiff /usr/local/bin/
 
-RUN <<EOF
+RUN --mount=type=bind,from=vmsifter-xen-builder,source=/code/xen-install,target=/code/xen-install \
+  --mount=type=bind,from=vmsifter-libvmi-builder,source=/code/libvmi-install,target=/code/libvmi-install <<EOF
 set -e
 apt-get update && apt-get install --no-install-recommends -y \
-  build-essential rsync curl sudo dmidecode libyajl-dev \
-  python3 python3-venv libjson-c-dev libglib2.0-dev libpixman-1-dev
+  rsync sudo dmidecode libyajl-dev \
+  libjson-c-dev libglib2.0-dev libpixman-1-dev
 rsync -au /code/xen-install/ /
 rsync -au /code/libvmi-install/ /usr/local/
 # cleanup
@@ -141,66 +162,12 @@ RUN chmod u+s /usr/local/sbin/xl
 # ensure injector is setuid to access xc interface
 RUN chmod u+s /usr/local/bin/injector
 
-# setup python env vars
-ENV PYTHONUNBUFFERED=1 \
-    # pip
-    PIP_DISABLE_PIP_VERSION_CHECK=on \
-    \
-    # Poetry
-    # https://python-poetry.org/docs/configuration/#using-environment-variables
-    POETRY_VERSION=${POETRY_VERSION} \
-    # make poetry install to this location
-    POETRY_HOME="/opt/poetry" \
-    # do not ask any interactive question
-    POETRY_NO_INTERACTION=1 \
-    # never create virtual environment automaticly, only use env prepared by us
-    POETRY_VIRTUALENVS_CREATE=false \
-    \
-    # this is where our requirements + virtual environment will live
-    VIRTUAL_ENV="/venv"
-
-# prepend poetry and venv to path
-ENV PATH="$POETRY_HOME/bin:$VIRTUAL_ENV/bin:$PATH"
-
-# prepare virtual env
-RUN python -m venv $VIRTUAL_ENV
-
-WORKDIR /code/
-ENV PYTHONPATH="/code:$PYTHONPATH"
-
-# install poetry - respects $POETRY_VERSION & $POETRY_HOME
-# The --mount will mount the buildx cache directory to where
-# Poetry and Pip store their cache so that they can re-use it
-# Use Debian's Python: Poetry depends on cryptography, which often has no wheel for
-# the latest PyPy and would need a Rust toolchain. VMSifter itself is installed in
-# $VIRTUAL_ENV and runs on the base image's Python.
-RUN --mount=type=cache,target=/root/.cache,sharing=locked <<EOF
-set -e
-curl -sSL https://install.python-poetry.org | /usr/bin/python3 -
-"$POETRY_HOME/venv/bin/python" -m pip install poetry-plugin-export==1.10.2
-EOF
-
-COPY ./poetry.lock ./pyproject.toml ./
-# install runtime deps
-# Use pip: for a PyPy environment, "poetry install" selects the wheels that are compatible
-# with the Python running Poetry, and would install CPython extensions
-RUN --mount=type=cache,target=/root/.cache,sharing=locked <<EOF
-set -e
-poetry export --only=main --output=/tmp/requirements.txt
-pip install --no-deps --require-hashes --requirement /tmp/requirements.txt
-rm /tmp/requirements.txt
-EOF
-COPY ./vmsifter ./vmsifter
-# install app
-RUN --mount=type=cache,target=/root/.cache,sharing=locked \
-  poetry install --only-root
-
 RUN <<EOF
 set -e
 echo "%sudo	ALL=(ALL:ALL) NOPASSWD:ALL" > /etc/sudoers.d/sudogrp
 # create group for developers
 groupadd dev
-# create first 500 users (avoid "I have no name" and "sudo: you do not exist in the passwd database")
+# create first 50 users (avoid "I have no name" and "sudo: you do not exist in the passwd database")
 for i in $(seq 50); do
     useradd --create-home "runner${i}" --groups dev
     # create "$HOME/.sudo_as_admin_successful" to prevent annoying message from Ubuntu /etc/bash.bashrc
@@ -212,28 +179,10 @@ EOF
 RUN mkdir /workdir && chmod o+w /workdir
 VOLUME ["/workdir"]
 
-# override xtf path since it has been copied in /code
-ENV VMSIFTER_INJECTOR.XENVM.XTF_PATH=/code/xtf
+WORKDIR /code/
+# xtf has been copied in /code
+ENV VMSIFTER_INJECTOR__XENVM__XTF_PATH=/code/xtf
 ENV VMSIFTER_WORKDIR=/workdir
 RUN ldconfig && mkdir -p /var/run/xen
-# ignore docopt SyntaxWarning
-# TODO: reduce scope to docopt
-ENV PYTHONWARNINGS="ignore"
-
-FROM python-base AS vmsifter-dev
-
-# ensure permissions for all users
-RUN chown -R root:dev /code
-
-ENTRYPOINT [ "poetry", "run", "vmsifter" ]
-
-FROM python-base AS vmsifter-prod
-
-RUN <<EOF
-set -e
-poetry build -f wheel
-python3 -m pip install --no-cache-dir dist/*.whl
-python3 -m pip install --no-cache-dir pdbpp==0.12.1
-EOF
 
 ENTRYPOINT ["vmsifter"]
