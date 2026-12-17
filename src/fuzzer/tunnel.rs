@@ -122,7 +122,8 @@ impl Tunnel {
     fn need_more_bytes(&mut self) {
         self.len += 1;
         if self.len > self.buf.len() {
-            // no room left: this path is a dead end
+            // no room left: this path is a dead end, and the last one when nothing follows
+            self.len = self.buf.len();
             if self.increment_last_byte() {
                 self.len = self.marker + 1;
             }
@@ -344,6 +345,19 @@ mod tests {
             intr_info: INTR_VALID | INTR_TYPE_HW_EXC << 8 | VECTOR_INVALID_OPCODE,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn incomplete_last_instruction_of_a_full_buffer_ends_the_search() {
+        let mut cfg = config();
+        cfg.insn_buf_size = 1;
+        let mut run = run("full-buffer-end", Tunnel::new(&[0xFE], 0, 0xFF, &cfg).unwrap());
+        assert_eq!(run.send(&incomplete()), Some(vec![0xFF]));
+        // no room for one more byte, and nothing after 0xff
+        assert_eq!(run.send(&incomplete()), None);
+        // what the worker asks once it is over
+        assert_eq!(run.tunnel.completion(), Some(100.0));
+        fs::remove_dir_all(run.dir).unwrap();
     }
 
     #[test]
