@@ -160,11 +160,11 @@ The `csvdiff` binary (`src/bin/csvdiff.rs`) compares two results files.
 ```
 main: run()
   |-- writes config.txt, cpuinfo
-  |-- injector::backend(): XenVm creates the parent VM (or Disasm)
+  |-- injector::backend(): XenVm reads the PCPUs of the host (or Disasm)
   |-- backend.slots(jobs): available PCPUs
-  |-- for each slot: backend.injector(slot)
+  |-- for each slot: backend.injector(slot), the first one creates the parent VM
   |     \-- SocketInjector: listens on injector_{pcpu}.sock, spawns the C injector
-  |           \-- C injector: forks the parent VM (COW), pins the fork, connects
+  |           \-- C injector: connects, forks the parent VM (COW), pins the fork
   |-- for each injector: worker thread
   |     |-- fuzzer::new(): the worker's share of the search space
   |     |-- fuzzer.current() -> injector.exec() -> fuzzer.feedback()

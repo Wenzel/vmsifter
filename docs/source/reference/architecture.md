@@ -47,8 +47,8 @@ Every backend expresses its results as the VMEXIT the Xen injector would report.
 #### XenVm (`xenvm.rs`)
 
 - **Once per run** (with the first injector): saves the output of `dmidecode` to the workdir, copies the XTF test VM configuration (`{xtf_path}/tests/vmsifter/test-{xl_config}-vmsifter.cfg`) to `{workdir}/parent_vm.cfg` with a VM name unique to the run, creates the "parent" VM paused (`xl create -p`), and runs the C injector's `--setup` mode on it. The parent VM configures performance counters and CPU features through a magic CPUID leaf (`0x13371337`), and has its registers initialized with canary values (`0x1100 + register_offset`). The parent VM is destroyed (`xl destroy`) when the backend is dropped.
-- **Per worker** (`SocketInjector`): listens on `{workdir}/injector_{pcpu}.sock`, spawns the C injector with `--socket`, `--domid`, `--insn-buf-size`, `--pin-cpu` and `--mtf` (`--drizzler` instead for the Drizzler fuzzer), and waits up to 30 seconds for it to connect. The C injector forks the parent VM using `xc_memshr_fork()` (lightweight copy-on-write clone) and pins the fork to the PCPU via `xl vcpu-pin`.
-- **Shutdown**: dropping the injector closes the socket; the C injector then destroys its fork VM and exits. It is killed if still running after 5 seconds. C injectors run in their own process group, so that CTRL-C in the terminal reaches `vmsifter` only.
+- **Per worker** (`SocketInjector`): listens on `{workdir}/injector_{pcpu}.sock`, spawns the C injector with `--socket`, `--domid`, `--insn-buf-size`, `--pin-cpu` and `--mtf` (`--drizzler` instead for the Drizzler fuzzer), and waits up to 30 seconds for it to connect, or until the run is stopped. The C injector forks the parent VM using `xc_memshr_fork()` (lightweight copy-on-write clone) and pins the fork to the PCPU via `xl vcpu-pin`.
+- **Shutdown**: dropping the injector closes the socket; the C injector then destroys its fork VM and exits. If it is still running after 5 seconds it gets SIGTERM, on which it destroys its fork VM as well, and SIGKILL 5 seconds later, which may leave the fork VM behind. C injectors run in their own process group, so that CTRL-C in the terminal reaches `vmsifter` only.
 
 `xl create`, `xl domid`, `xl destroy`, `xenpm`, `dmidecode` and the injector's `--setup` are run through `sudo`.
 
@@ -365,10 +365,10 @@ The workdir also receives `worker_{id}.log` per worker, `config.txt`, `cpuinfo`,
 
 ```{mermaid}
 flowchart TD
-    E["main: run()"] --> B["injector::backend(): XenVm creates the parent VM"]
+    E["main: run()"] --> B["injector::backend(): XenVm reads the PCPUs of the host"]
     B --> P["Backend::slots(): available PCPUs"]
-    P --> |"for each PCPU"| INJ["Backend::injector(): listen on injector_{pcpu}.sock"]
-    INJ --> C["Spawn C injector: fork parent (COW), pin to PCPU, connect"]
+    P --> |"for each PCPU"| INJ["Backend::injector(): create the parent VM (first call), listen on injector_{pcpu}.sock"]
+    INJ --> C["Spawn C injector: connect, fork parent (COW), pin to PCPU"]
     INJ --> W["Worker (thread): current / exec / feedback loop"]
     W --> F["fuzzer::new(): share of the search space"]
     W --> X["Fuzzer ↔ socket ↔ C injector ↔ VM fork"]

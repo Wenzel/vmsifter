@@ -133,7 +133,7 @@ fn run(cfg: &Config) -> io::Result<()> {
 
 fn main() -> ExitCode {
     // The Python version (Dynaconf) also reads nested settings from names with dots:
-    // VMSIFTER_INJECTOR.XENVM.XTF_PATH, as the Dockerfile sets it.
+    // VMSIFTER_INJECTOR.XENVM.XTF_PATH, as its Dockerfile set it.
     for (name, value) in env::vars_os() {
         if let Some(name) = name
             .to_str()
