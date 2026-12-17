@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -22,8 +23,26 @@ const FRAME: Duration = Duration::from_millis(100);
 const STALE: Duration = Duration::from_secs(1);
 
 /// Draw until `finished` says the workers are. `q` and CTRL-C set `stop`.
-pub fn run(slots: &[u32], statuses: &[Status], stop: &AtomicBool, finished: impl Fn() -> bool) -> io::Result<()> {
+pub fn run(
+    slots: &[u32],
+    statuses: &[Status],
+    stop: &'static AtomicBool,
+    finished: impl Fn() -> bool,
+) -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
+    // Keys are read by a thread nobody waits for: once the terminal is gone, crossterm
+    // spins in its reader instead of returning, and the run still has to be torn down.
+    thread::spawn(move || {
+        while let Ok(event) = event::read() {
+            if let Event::Key(key) = event {
+                // the terminal is in raw mode: CTRL-C is a key, not a signal
+                let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl_c || key.code == KeyCode::Char('q') {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    });
     let begin = Instant::now();
     let mut frames = || -> io::Result<()> {
         loop {
@@ -34,19 +53,12 @@ pub fn run(slots: &[u32], statuses: &[Status], stop: &AtomicBool, finished: impl
             if over {
                 return Ok(());
             }
-            if event::poll(FRAME)? {
-                if let Event::Key(key) = event::read()? {
-                    // the terminal is in raw mode: CTRL-C is a key, not a signal
-                    let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-                    if ctrl_c || key.code == KeyCode::Char('q') {
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
+            thread::sleep(FRAME);
         }
     };
     let outcome = frames();
-    ratatui::restore();
+    // nothing to restore, and nowhere to say so, when the terminal is gone
+    let _ = ratatui::try_restore();
     outcome
 }
 
