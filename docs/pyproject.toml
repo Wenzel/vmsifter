@@ -20,3 +20,7 @@ dependencies = [
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# only the dependencies matter: there is no package to find in docs/
+packages = []
