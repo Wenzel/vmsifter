@@ -1,0 +1,14 @@
+[package]
+name = "vmsifter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+# SIGINT and SIGTERM must end in the teardown of the parent VM
+ctrlc = { version = "3", features = ["termination"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
+# std has no SOCK_SEQPACKET Unix sockets, and that is what the C injector speaks
+socket2 = { version = "0.6", features = ["all"] }
