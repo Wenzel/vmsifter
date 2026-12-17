@@ -150,7 +150,7 @@ for insn_bytes in csv_reader:
     csv_writer.write(insn_bytes, fault_type, reg_delta(regs))
 ```
 
-What VMSifter would add: `ProcessPoolExecutor` parallelism — but a simple `multiprocessing.Pool` does the same without needing CPU pinning. What VMSifter would impose: Unix socket protocol, C subprocess, Xen-centric configuration — all overhead for something that's a Python function call.
+What VMSifter would add: worker parallelism — but a simple `multiprocessing.Pool` does the same without needing CPU pinning. What VMSifter would impose: Unix socket protocol, C subprocess, Xen-centric configuration — all overhead for something that's a function call.
 
 **These belong in a separate tool** that reads VMSifter's instruction CSV and produces emulator result CSVs.
 
@@ -193,7 +193,9 @@ All backends — whether inside or outside VMSifter — produce and consume CSV 
 | **CSV** (replay) | No | Xen, KVM |
 | **Drizzler** | No (but needs memory region setup) | Xen, KVM |
 
-All fuzzer × injector combinations within VMSifter are valid. The Tunnel fuzzer requires EPT/NPT feedback, which all VMSifter injectors provide by definition (they're hypervisors on real hardware).
+All fuzzer × hypervisor injector combinations within VMSifter are valid. The Tunnel fuzzer requires EPT/NPT feedback, which all hypervisor injectors provide by definition (they're hypervisors on real hardware).
+
+VMSifter also has a `DISASM` injector (`src/injector/disasm.rs`), which decodes instructions instead of executing them. It exists to run the fuzzers and the tests without Xen, not as a differential testing backend.
 
 ## End-to-End Differential Testing Flow
 
