@@ -87,7 +87,7 @@ const U32_OFFSET: usize = (3 + NB_PERFCT + NB_REGS + 1) * 8;
 
 impl ExecResult {
     pub fn from_bytes(bytes: &[u8; MSG_SIZE]) -> Self {
-        let mut u64s = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
+        let mut u64s = bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c));
         let mut next = || u64s.next().unwrap();
         let (reason, qualification, stack_value) = (next(), next(), next());
         let perfct = array::from_fn(|_| next());
@@ -118,8 +118,8 @@ impl ExecResult {
             .chain(self.perfct)
             .chain(self.regs)
             .chain([self.gla]);
-        for (chunk, v) in bytes.chunks_exact_mut(8).zip(u64s) {
-            chunk.copy_from_slice(&v.to_le_bytes());
+        for (chunk, v) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(u64s) {
+            *chunk = v.to_le_bytes();
         }
         let u32s = [
             self.intr_info,
@@ -129,8 +129,8 @@ impl ExecResult {
             self.insn_length,
             self.insn_info,
         ];
-        for (chunk, v) in bytes[U32_OFFSET..].chunks_exact_mut(4).zip(u32s) {
-            chunk.copy_from_slice(&v.to_le_bytes());
+        for (chunk, v) in bytes[U32_OFFSET..].as_chunks_mut::<4>().0.iter_mut().zip(u32s) {
+            *chunk = v.to_le_bytes();
         }
         bytes
     }
