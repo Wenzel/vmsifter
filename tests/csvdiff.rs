@@ -42,6 +42,16 @@ fn run_to_run_noise_is_not_a_difference() {
 }
 
 #[test]
+fn the_same_partial_row_in_both_files_is_not_a_match() {
+    let row = "90,1,vmexit:37,cpu_len:1,3,10,20,0,0,0,0,rip:0xa000";
+    // two runs interrupted while writing the same row
+    let (status, output) = csvdiff("partial", &[row, "0f0b,2,vmex"], &[row, "0f0b,2,vmex"]);
+    assert_eq!(status, 1, "{output}");
+    assert!(output.contains("line 3: incomplete row"), "{output}");
+    assert!(output.contains("2 rows compared, 1 different"), "{output}");
+}
+
+#[test]
 fn differences_are_located() {
     let (status, output) = csvdiff(
         "differences",

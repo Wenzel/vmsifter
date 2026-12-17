@@ -96,7 +96,8 @@ fn run(path_a: &str, path_b: &str) -> io::Result<bool> {
         }
         line += 1;
         rows += 1;
-        if row_a == row_b {
+        // the same partial row at the end of two interrupted runs is not a row that matches
+        if row_a == row_b && row_a.split(',').count() == COLUMNS.len() {
             continue;
         }
         let (fields_a, fields_b): (Vec<&str>, Vec<&str>) = (row_a.split(',').collect(), row_b.split(',').collect());
