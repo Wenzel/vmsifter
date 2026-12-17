@@ -20,13 +20,28 @@ use crate::output::CsvOutput;
 pub struct Snapshot {
     pub range: String,
     pub nb_insn: u64,
-    /// `Fuzzer::progress()`: the current instruction, and how far the search is.
-    pub progress: String,
+    /// The instruction being run, and the byte of it the search is moving.
+    pub insn: Vec<u8>,
+    pub marker: Option<usize>,
+    /// Share of the range covered so far, in percent.
+    pub completion: Option<f64>,
     /// Executions per second since the previous snapshot.
     pub speed: u64,
     pub general: BTreeMap<String, u64>,
     pub updated: Option<Instant>,
-    pub done: bool,
+    /// Why the worker is over, `None` while it runs.
+    pub end: Option<End>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum End {
+    /// The fuzzer has nothing left to run.
+    Complete,
+    MaxInsn,
+    /// CTRL-C, SIGTERM.
+    Stopped,
+    InjectorGone,
+    Failed(String),
 }
 
 pub type Status = Mutex<Snapshot>;
@@ -72,6 +87,7 @@ pub fn run(
     let begin = Instant::now();
     let mut refresh_begin = begin;
     let mut published = begin;
+    let mut injector_gone = false;
     let mut fuzz = || -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && cfg.max_insn.is_none_or(|max| stats.nb_insn < max) {
             let Some(insn) = fuzzer.current() else { break };
@@ -89,7 +105,10 @@ pub fn run(
                 let mut snapshot = status.lock().unwrap();
                 snapshot.speed = ((index - snapshot.nb_insn) as f64 / since.as_secs_f64()) as u64;
                 snapshot.nb_insn = index;
-                snapshot.progress = fuzzer.progress();
+                snapshot.insn.clear();
+                snapshot.insn.extend_from_slice(insn);
+                snapshot.marker = fuzzer.marker();
+                snapshot.completion = fuzzer.completion();
                 snapshot.general.clone_from(&stats.general);
                 published = Instant::now();
                 snapshot.updated = Some(published);
@@ -106,6 +125,7 @@ pub fn run(
                     ) =>
                 {
                     writeln!(log, "[{index}]Injector has closed the communication")?;
+                    injector_gone = true;
                     break;
                 }
                 Err(e) => return Err(e),
@@ -123,7 +143,14 @@ pub fn run(
         let mut snapshot = status.lock().unwrap();
         snapshot.nb_insn = stats.nb_insn;
         snapshot.general.clone_from(&stats.general);
-        snapshot.done = true;
+        snapshot.completion = fuzzer.completion();
+        snapshot.end = Some(match &outcome {
+            Err(e) => End::Failed(e.to_string()),
+            Ok(()) if injector_gone => End::InjectorGone,
+            Ok(()) if fuzzer.current().is_none() => End::Complete,
+            Ok(()) if cfg.max_insn.is_some_and(|max| stats.nb_insn >= max) => End::MaxInsn,
+            Ok(()) => End::Stopped,
+        });
     }
 
     // the statistics and what was logged so far are kept, even after an error

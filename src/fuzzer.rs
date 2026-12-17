@@ -24,6 +24,14 @@ pub trait Fuzzer: Send {
     fn range_str(&self) -> String {
         "Undefined".to_string()
     }
+    /// Index in `current` of the byte the search is moving, for the display.
+    fn marker(&self) -> Option<usize> {
+        None
+    }
+    /// Share of the search space covered so far, in percent.
+    fn completion(&self) -> Option<f64> {
+        None
+    }
     /// Where the search is, for the log.
     fn progress(&self) -> String {
         // the bytes, padded to the 15 of the longest x86 instruction

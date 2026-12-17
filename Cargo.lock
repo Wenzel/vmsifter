@@ -1744,6 +1744,7 @@ dependencies = [
  "ctrlc",
  "hexpatch-keystone",
  "iced-x86",
+ "libc",
  "ratatui",
  "socket2",
 ]

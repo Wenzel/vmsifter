@@ -239,6 +239,16 @@ impl Fuzzer for Tunnel {
         format!("[0x{}-0x{:02x}]", hex(&self.buf[..self.len]), self.end_first_byte)
     }
 
+    fn marker(&self) -> Option<usize> {
+        Some(self.marker)
+    }
+
+    fn completion(&self) -> Option<f64> {
+        let (first, last) = self.completion;
+        let current = leading(&self.buf[..self.len], self.precision);
+        Some((current as f64 - first as f64) * 100.0 / (last as f64 - first as f64))
+    }
+
     /// The instruction with its marker byte highlighted, and the completion rate: `00 [c0] 00  | 0.2930%`.
     fn progress(&self) -> String {
         let bytes: Vec<String> = self.buf[..self.len].iter().map(|b| format!("{b:02x}")).collect();
@@ -248,9 +258,7 @@ impl Fuzzer for Tunnel {
         let end = (stop + 2).min(text.len());
         let width = self.buf.len() * 3 - 1;
         let filler = " ".repeat(width.saturating_sub(text.len()) + 2);
-        let (first, last) = self.completion;
-        let current = leading(&self.buf[..self.len], self.precision);
-        let rate = (current as f64 - first as f64) * 100.0 / (last as f64 - first as f64);
+        let rate = Fuzzer::completion(self).unwrap_or_default();
         format!(
             "{}[{}]{}{filler} | {rate:.*}%",
             &text[..stop],

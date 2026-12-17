@@ -76,7 +76,9 @@ fn run(cfg: &Config) -> io::Result<()> {
             .map(|(id, ((mut injector, slot), status))| {
                 eprintln!("Assign Worker ID {id} => slot {slot}");
                 s.spawn(move || {
-                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers)?;
+                    // a fuzzer that cannot start is an end as well, for who watches the workers
+                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers)
+                        .inspect_err(|e| status.lock().unwrap().end = Some(worker::End::Failed(e.to_string())))?;
                     // the injector is dropped with this thread: stopped before the backend goes
                     worker::run(id, cfg, &mut *fuzzer, &mut *injector, &STOP, status)
                 })
@@ -84,7 +86,9 @@ fn run(cfg: &Config) -> io::Result<()> {
             .collect();
         if live {
             // the workers do not depend on it: without a display, they go on
-            if let Err(e) = tui::run(&slots, &statuses, &STOP, || workers.iter().all(|w| w.is_finished())) {
+            if let Err(e) = tui::run(cfg, seed, &slots, &statuses, &STOP, || {
+                workers.iter().all(|w| w.is_finished())
+            }) {
                 eprintln!("No live view: {e}");
             }
         }

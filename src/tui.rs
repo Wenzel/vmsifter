@@ -1,29 +1,52 @@
 // Copyright (C) 2022 Intel Corporation
 // SPDX-License-Identifier: MIT
 
-//! Live view of a run: where each worker is, and the statistics of all of them.
-//! A view only: the logs and the results are written as without it.
+//! Live view of a run: where each worker is, the statistics of all of them, what the
+//! run writes. A view only: the logs and the results are written as without it.
 
-use std::collections::BTreeMap;
-use std::io;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io, thread};
 
+use clap::ValueEnum;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::Stylize;
-use ratatui::widgets::{Block, Row, Table};
+use ratatui::style::{Color, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Row, Sparkline, Table};
 use ratatui::Frame;
-use vmsifter::worker::{Snapshot, Status};
+use vmsifter::config::Config;
+use vmsifter::worker::{End, Snapshot, Status};
 
 /// 10 frames per second.
 const FRAME: Duration = Duration::from_millis(100);
-/// A worker silent for that long is waiting on its injector, or gone.
+/// A worker silent for that long is waiting on its injector.
 const STALE: Duration = Duration::from_secs(1);
+/// Seconds of speed kept for the graph.
+const HISTORY: usize = 600;
+/// A worker under that share of the median speed stands out.
+const SLOW: f64 = 0.7;
+
+/// What does not change at every frame: sampled once per second.
+#[derive(Default)]
+struct Slow {
+    /// Speed of the run, one value per second.
+    speeds: VecDeque<u64>,
+    /// Size of the CSV files of the workdir, and how fast it grows, in bytes per second.
+    results: u64,
+    growth: f64,
+    disk_free: Option<u64>,
+}
 
 /// Draw until `finished` says the workers are. `q` and CTRL-C set `stop`.
 pub fn run(
+    cfg: &Config,
+    seed: u64,
     slots: &[u32],
     statuses: &[Status],
     stop: &'static AtomicBool,
@@ -43,13 +66,37 @@ pub fn run(
             }
         }
     });
+    let header = format!(
+        " {} · {}-bit · {} · {} · seed {seed} · {}",
+        name(cfg.fuzzer_mode).to_uppercase(),
+        name(cfg.exec_mode),
+        name(cfg.injector_mode).to_uppercase(),
+        name(cfg.core_type),
+        cfg.workdir.display()
+    );
+
     let begin = Instant::now();
+    let mut slow = Slow::default();
+    let mut sampled = begin;
+    let first_results = csv_size(&cfg.workdir);
     let mut frames = || -> io::Result<()> {
         loop {
             let over = finished();
             // a copy of each worker's state: no lock is held while drawing
             let workers: Vec<Snapshot> = statuses.iter().map(|s| s.lock().unwrap().clone()).collect();
-            terminal.draw(|frame| draw(frame, slots, &workers, begin.elapsed(), stop.load(Ordering::Relaxed)))?;
+            if sampled.elapsed() >= Duration::from_secs(1) || slow.speeds.is_empty() {
+                sampled = Instant::now();
+                if slow.speeds.len() == HISTORY {
+                    slow.speeds.pop_front();
+                }
+                slow.speeds
+                    .push_back(running(&workers).map(|worker| worker.speed).sum());
+                slow.results = csv_size(&cfg.workdir);
+                slow.growth = slow.results.saturating_sub(first_results) as f64 / begin.elapsed().as_secs_f64();
+                slow.disk_free = disk_free(&cfg.workdir);
+            }
+            let stopping = stop.load(Ordering::Relaxed);
+            terminal.draw(|frame| draw(frame, &header, slots, &workers, &slow, begin.elapsed(), stopping))?;
             if over {
                 return Ok(());
             }
@@ -60,6 +107,42 @@ pub fn run(
     // nothing to restore, and nowhere to say so, when the terminal is gone
     let _ = ratatui::try_restore();
     outcome
+}
+
+/// A setting as it is written on the command line.
+fn name(value: impl ValueEnum) -> String {
+    value
+        .to_possible_value()
+        .map(|value| value.get_name().to_string())
+        .unwrap_or_default()
+}
+
+fn running(workers: &[Snapshot]) -> impl Iterator<Item = &Snapshot> {
+    workers.iter().filter(|worker| worker.end.is_none())
+}
+
+/// Bytes of the results written so far.
+fn csv_size(workdir: &Path) -> u64 {
+    fs::read_dir(workdir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "csv"))
+        .filter_map(|entry| Some(entry.metadata().ok()?.len()))
+        .sum()
+}
+
+/// Bytes an unprivileged process can still write where `path` is.
+fn disk_free(path: &Path) -> Option<u64> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated, and `stat` is only read once statvfs has filled it
+    unsafe {
+        (libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) == 0).then(|| {
+            let stat = stat.assume_init();
+            stat.f_bavail * stat.f_frsize
+        })
+    }
 }
 
 /// 1234567 as 1,234,567
@@ -75,88 +158,257 @@ fn thousands(n: u64) -> String {
     out
 }
 
-fn draw(frame: &mut Frame, slots: &[u32], workers: &[Snapshot], elapsed: Duration, stopping: bool) {
-    // header and borders around one line per worker; the statistics take what is left
-    let [top, bottom] =
-        Layout::vertical([Constraint::Length(workers.len() as u16 + 3), Constraint::Fill(1)]).areas(frame.area());
-
-    let now = Instant::now();
-    let rows = workers.iter().zip(slots).enumerate().map(|(id, (worker, slot))| {
-        let speed = if worker.done {
-            "done".to_string()
-        } else {
-            thousands(worker.speed)
-        };
-        let row = Row::new([
-            id.to_string(),
-            slot.to_string(),
-            speed,
-            worker.progress.clone(),
-            worker.range.clone(),
-        ]);
-        if worker.done || worker.updated.is_none_or(|updated| now - updated > STALE) {
-            row.dim()
-        } else {
-            row
+/// 1536 as 1.5 KB
+fn bytes(n: f64) -> String {
+    let mut n = n;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if n < 1024.0 {
+            break;
         }
-    });
-    let title = if stopping {
-        " Workers: stopping "
-    } else {
-        " Workers: q to stop "
-    };
-    let widths = [
-        Constraint::Length(2),
-        Constraint::Length(4),
-        Constraint::Length(10),
-        Constraint::Min(62),
-        Constraint::Fill(1),
-    ];
-    let table = Table::new(rows, widths)
-        .header(Row::new(["id", "slot", "exec/s", "current insn | done", "range"]).bold())
-        .block(Block::bordered().title(title));
-    frame.render_widget(table, top);
+        n /= 1024.0;
+        unit = next;
+    }
+    format!("{n:.1} {unit}")
+}
 
-    let total: u64 = workers.iter().map(|worker| worker.nb_insn).sum();
-    let speed: u64 = workers
-        .iter()
-        .filter(|worker| !worker.done)
-        .map(|worker| worker.speed)
-        .sum();
+/// 93784 s as 1d 2h
+fn duration(secs: f64) -> String {
+    let secs = secs as u64;
+    match secs {
+        86400.. => format!("{}d {}h", secs / 86400, secs % 86400 / 3600),
+        3600.. => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}m {}s", secs / 60, secs % 60),
+    }
+}
+
+/// `[0x000000000000000000000000000000-0x3f]` as `[0x0000…-0x3f]`
+fn shorten(range: &str) -> String {
+    let chars: Vec<char> = range.chars().collect();
+    if chars.len() <= 20 {
+        return range.to_string();
+    }
+    let head: String = chars[..7].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// The bytes of an instruction, the one the search is moving standing out.
+fn insn_line(worker: &Snapshot) -> Line<'static> {
+    const SHOWN: usize = 15;
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, byte) in worker.insn.iter().take(SHOWN).enumerate() {
+        let text = format!("{byte:02x} ");
+        spans.push(if worker.marker == Some(i) {
+            text.yellow().bold()
+        } else {
+            text.into()
+        });
+    }
+    if worker.insn.len() > SHOWN {
+        spans.push(format!("… {} bytes", worker.insn.len()).dim());
+    }
+    Line::from(spans)
+}
+
+fn draw(
+    frame: &mut Frame,
+    header: &str,
+    slots: &[u32],
+    workers: &[Snapshot],
+    slow: &Slow,
+    elapsed: Duration,
+    stopping: bool,
+) {
     let mut general: BTreeMap<&str, u64> = BTreeMap::new();
     for (exit_type, count) in workers.iter().flat_map(|worker| &worker.general) {
         *general.entry(exit_type).or_default() += count;
     }
     let mut exits: Vec<(&str, u64)> = general.into_iter().collect();
     exits.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    let executed: u64 = exits.iter().map(|&(_, count)| count).sum();
 
-    let secs = elapsed.as_secs();
-    let running = workers.iter().filter(|worker| !worker.done).count();
-    let mut rows = vec![
-        Row::new([
-            "elapsed".to_string(),
-            format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
-            String::new(),
-        ]),
-        Row::new([
-            "workers".to_string(),
-            format!("{running} / {}", workers.len()),
-            String::new(),
-        ]),
-        Row::new(["insn".to_string(), thousands(total), String::new()]),
-        Row::new(["exec/s".to_string(), thousands(speed), String::new()]),
-    ];
-    rows.extend(exits.into_iter().map(|(exit_type, count)| {
-        Row::new([
-            exit_type.to_string(),
-            thousands(count),
-            format!("{:.1}%", count as f64 * 100.0 / executed.max(1) as f64),
-        ])
-    }));
-    let widths = [Constraint::Length(64), Constraint::Length(15), Constraint::Length(6)];
+    // one line per worker or exit type, in their borders; the graph takes what is left
+    let [top, table, middle, graph] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(workers.len() as u16 + 3),
+        Constraint::Length(exits.len().max(6) as u16 + 2),
+        Constraint::Fill(1),
+    ])
+    .areas(frame.area());
+    let [run, exit_types] = Layout::horizontal([Constraint::Length(46), Constraint::Fill(1)]).areas(middle);
+
+    let state = if stopping {
+        " stopping ".black().on_yellow()
+    } else {
+        " q: stop ".dim()
+    };
     frame.render_widget(
-        Table::new(rows, widths).block(Block::bordered().title(" Stats ")),
-        bottom,
+        Line::from(vec![
+            " VMSifter ".bold().reversed(),
+            header.to_string().into(),
+            "  ".into(),
+            state,
+        ]),
+        top,
+    );
+
+    // Workers
+    let mut speeds: Vec<u64> = running(workers).map(|worker| worker.speed).collect();
+    speeds.sort_unstable();
+    let median = speeds.get(speeds.len() / 2).copied().unwrap_or(0);
+    let now = Instant::now();
+    let rows = workers.iter().zip(slots).enumerate().map(|(id, (worker, slot))| {
+        let stale = worker.updated.is_none_or(|updated| now - updated > STALE);
+        let (state, color) = match &worker.end {
+            None if stale => ("stalled", Color::Red),
+            None => ("running", Color::Reset),
+            Some(End::Complete) => ("complete", Color::Green),
+            Some(End::MaxInsn) => ("max-insn", Color::Green),
+            Some(End::Stopped) => ("stopped", Color::Yellow),
+            Some(End::InjectorGone) => ("injector gone", Color::Red),
+            Some(End::Failed(_)) => ("failed", Color::Red),
+        };
+        let speed = match &worker.end {
+            Some(_) => "".into(),
+            // three workers at least: a median of two says nothing
+            None if speeds.len() > 2 && (worker.speed as f64) < median as f64 * SLOW => {
+                thousands(worker.speed).yellow()
+            }
+            None => thousands(worker.speed).into(),
+        };
+        let insn = match &worker.end {
+            Some(End::Failed(error)) => Line::from(error.clone().red()),
+            _ => insn_line(worker),
+        };
+        let row = Row::new(vec![
+            Cell::from(id.to_string()),
+            Cell::from(slot.to_string()),
+            Cell::from(state.fg(color)),
+            Cell::from(Line::from(speed).right_aligned()),
+            Cell::from(Line::from(thousands(worker.nb_insn)).right_aligned()),
+            Cell::from(
+                Line::from(worker.completion.map(|rate| format!("{rate:.4}%")).unwrap_or_default()).right_aligned(),
+            ),
+            Cell::from(insn),
+            Cell::from(shorten(&worker.range).dim()),
+        ]);
+        if worker.end.is_some() {
+            row.dim()
+        } else {
+            row
+        }
+    });
+    let widths = [
+        Constraint::Length(2),
+        Constraint::Length(4),
+        Constraint::Length(13),
+        Constraint::Length(10),
+        Constraint::Length(15),
+        Constraint::Length(10),
+        Constraint::Length(46),
+        Constraint::Fill(1),
+    ];
+    let header_row = Row::new(vec![
+        Cell::from("id"),
+        Cell::from("slot"),
+        Cell::from("state"),
+        Cell::from(Line::from("exec/s").right_aligned()),
+        Cell::from(Line::from("insn").right_aligned()),
+        Cell::from(Line::from("done").right_aligned()),
+        Cell::from("current insn"),
+        Cell::from("range"),
+    ])
+    .bold();
+    frame.render_widget(
+        Table::new(rows, widths)
+            .column_spacing(2)
+            .header(header_row)
+            .block(Block::bordered().title(" Workers ")),
+        table,
+    );
+
+    // Run
+    let total: u64 = workers.iter().map(|worker| worker.nb_insn).sum();
+    let speed: u64 = running(workers).map(|worker| worker.speed).sum();
+    let average = (total as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
+    let secs = elapsed.as_secs();
+    let full = match slow.disk_free {
+        Some(free) if slow.growth > 0.0 => format!(" · full in {}", duration(free as f64 / slow.growth)),
+        _ => String::new(),
+    };
+    let rows = [
+        (
+            "elapsed",
+            format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
+        ),
+        (
+            "workers",
+            format!("{} / {} running", running(workers).count(), workers.len()),
+        ),
+        ("insn", thousands(total)),
+        ("exec/s", format!("{} · avg {}", thousands(speed), thousands(average))),
+        (
+            "results",
+            format!("{} · {}/h", bytes(slow.results as f64), bytes(slow.growth * 3600.0)),
+        ),
+        (
+            "disk free",
+            format!(
+                "{}{full}",
+                slow.disk_free.map(|free| bytes(free as f64)).unwrap_or_default()
+            ),
+        ),
+    ]
+    .map(|(label, value)| Row::new([Cell::from(label.dim()), Cell::from(value)]));
+    frame.render_widget(
+        Table::new(rows, [Constraint::Length(10), Constraint::Fill(1)]).block(Block::bordered().title(" Run ")),
+        run,
+    );
+
+    // Exit types
+    const BAR: usize = 30;
+    let executed: u64 = exits.iter().map(|&(_, count)| count).sum();
+    let rows = exits.iter().map(|&(exit_type, count)| {
+        let share = count as f64 / executed.max(1) as f64;
+        // retries: not a result, and a sign that something disturbs the cores when it grows
+        let color = if exit_type == "interrupted" {
+            Color::Yellow
+        } else {
+            Color::Cyan
+        };
+        Row::new(vec![
+            Cell::from(exit_type.to_string()),
+            Cell::from(Line::from(thousands(count)).right_aligned()),
+            Cell::from(Line::from(format!("{:.1}%", share * 100.0)).right_aligned()),
+            Cell::from("█".repeat((share * BAR as f64).round() as usize).fg(color)),
+        ])
+    });
+    let widths = [
+        Constraint::Max(62),
+        Constraint::Length(15),
+        Constraint::Length(6),
+        Constraint::Length(BAR as u16),
+    ];
+    frame.render_widget(
+        Table::new(rows, widths)
+            .column_spacing(2)
+            .block(Block::bordered().title(" Exit types ")),
+        exit_types,
+    );
+
+    // Speed
+    let width = graph.width.saturating_sub(2) as usize;
+    let shown: Vec<u64> = slow.speeds.iter().rev().take(width).rev().copied().collect();
+    let title = format!(
+        " exec/s, last {} · max {} ",
+        duration(shown.len() as f64),
+        thousands(shown.iter().copied().max().unwrap_or(0))
+    );
+    frame.render_widget(
+        Sparkline::default()
+            .data(&shown)
+            .fg(Color::Cyan)
+            .block(Block::bordered().title(title)),
+        graph,
     );
 }
