@@ -57,7 +57,7 @@ git reset --hard $(git describe --tags --abbrev=0)
 
 Update Grub and adapt `dom0_mem` and `dom0_max_vcpus` settings as needed:
 ```shell
-echo "GRUB_CMDLINE_XEN_DEFAULT=\"hap_1gb=false hap_2mb=false ept=ad=0 altp2m=1 apicv=0 smt=0 console=vga hpet=legacy-replacement dom0_mem=8096M dom0_max_vcpus=4 dom0_vcpus_pin=1 iommu=no-sharept spec-ctrl=0 xpti=0 vpmu=bts \\\"cpufreq=hwp:hdc=0;xen:performance,verbose\\\"\"" >> /etc/default/grub
+echo "GRUB_CMDLINE_XEN_DEFAULT=\"hap_1gb=false hap_2mb=false ept=ad=0 altp2m=1 apicv=0 smt=0 console=vga hpet=legacy-replacement dom0_mem=8096M dom0_max_vcpus=8 dom0_vcpus_pin=1 iommu=no-sharept spec-ctrl=0 xpti=0 vpmu=bts \\\"cpufreq=hwp:hdc=0;xen:performance,verbose\\\"\"" >> /etc/default/grub
 sudo mv /etc/grub.d/20_linux_xen /etc/grub.d/09_linux_xen
 sudo update-grub
 ```

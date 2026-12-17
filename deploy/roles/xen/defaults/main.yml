@@ -1,5 +1,5 @@
 xen_deb_url: "{{ TODO }}"
 # PCPUs to pin the Dom0 VCPUs on, one each, instead of the first ones Xen gives them:
 # on a hybrid CPU, E-cores, so that every P-core is left to VMSifter.
-# i9-14900K (P-cores are PCPUs 0 to 15, E-cores 16 to 31): [16, 17, 18, 19]
+# i9-14900K (P-cores are PCPUs 0 to 15, E-cores 16 to 31), 8 Dom0 VCPUs: [16, 17, 18, 19, 20, 21, 22, 23]
 xen_dom0_pcpus: []
