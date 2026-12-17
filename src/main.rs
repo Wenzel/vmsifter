@@ -1,14 +1,16 @@
 // Copyright (C) 2022 Intel Corporation
 // SPDX-License-Identifier: MIT
 
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, thread};
 
 use clap::Parser;
-use vmsifter::config::{Config, FuzzerMode};
+use vmsifter::config::{Config, FuzzerMode, Ui};
 use vmsifter::{fuzzer, injector, worker};
+
+mod tui;
 
 /// Set by SIGINT / SIGTERM: the workers stop, then everything is torn down.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -59,20 +61,33 @@ fn run(cfg: &Config) -> io::Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
 
     let nb_workers = slots.len();
+    let statuses: Vec<worker::Status> = slots.iter().map(|_| worker::Status::default()).collect();
+    let live = match cfg.ui {
+        Ui::Auto => io::stdin().is_terminal() && io::stderr().is_terminal(),
+        Ui::Tui => true,
+        Ui::Plain => false,
+    };
     let results: Vec<thread::Result<io::Result<worker::Stats>>> = thread::scope(|s| {
         let workers: Vec<_> = injectors
             .into_iter()
             .zip(&slots)
+            .zip(&statuses)
             .enumerate()
-            .map(|(id, (mut injector, slot))| {
+            .map(|(id, ((mut injector, slot), status))| {
                 eprintln!("Assign Worker ID {id} => slot {slot}");
                 s.spawn(move || {
                     let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers)?;
                     // the injector is dropped with this thread: stopped before the backend goes
-                    worker::run(id, cfg, &mut *fuzzer, &mut *injector, &STOP)
+                    worker::run(id, cfg, &mut *fuzzer, &mut *injector, &STOP, status)
                 })
             })
             .collect();
+        if live {
+            // the workers do not depend on it: without a display, they go on
+            if let Err(e) = tui::run(&slots, &statuses, &STOP, || workers.iter().all(|w| w.is_finished())) {
+                eprintln!("No live view: {e}");
+            }
+        }
         workers.into_iter().map(|w| w.join()).collect()
     });
 

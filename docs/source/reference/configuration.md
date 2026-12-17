@@ -144,6 +144,16 @@ Option: `--extra-byte` — Variable: `VMSIFTER_EXTRA_BYTE`
 
 Default: `0`
 
+### `ui`
+
+Option: `--ui <auto|tui|plain>` — Variable: `VMSIFTER_UI`
+
+What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
+
+The logs and the results are the same in both.
+
+Default: `auto`
+
 ### `core_type`
 
 Option: `--core-type <pcore|ecore>` — Variable: `VMSIFTER_CORE_TYPE`

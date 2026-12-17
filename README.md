@@ -125,6 +125,11 @@ through `sudo`.
 It creates the parent XTF VM, forks it once per worker, fuzzes until interrupted
 (or `--max-insn`), and destroys the parent VM on exit, CTRL-C and errors included.
 
+On a terminal, a live view shows where each worker is (speed, current instruction,
+completion) and the statistics of the run, refreshed 10 times per second; `q` or CTRL-C stop
+the run. `--ui plain` keeps the plain messages, which is also what a run prints when its
+output is not a terminal (`./run.sh -t false`).
+
 Every setting is an option (`vmsifter --help`) and an environment variable: `VMSIFTER_JOBS`,
 `VMSIFTER_X86__EXEC_MODE`, `VMSIFTER_INJECTOR__XENVM__PERFCTS`, ... `settings.toml` is not read.
 See the [configuration reference](docs/source/reference/configuration.md).

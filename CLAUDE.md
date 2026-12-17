@@ -187,6 +187,7 @@ Every setting is a command-line option (clap, `src/config.rs`) and a `VMSIFTER_*
 
 - `src/`: Rust crate `vmsifter`
   - `main.rs`, `worker.rs`: Orchestration and per-CPU execution
+  - `tui.rs`: Live view of a run (`--ui`), fed by the `worker::Snapshot` each worker publishes every 50 ms
   - `config.rs`: Options and environment variables
   - `injector/`: `Backend` and `Injector` traits (`mod.rs`), Xen (`xenvm.rs`) and disassembler (`disasm.rs`) implementations
   - `fuzzer.rs`, `fuzzer/`: `Fuzzer` trait, Random and CSV fuzzers; Tunnel (`tunnel.rs`), Drizzler (`drizzler.rs`)

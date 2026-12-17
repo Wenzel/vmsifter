@@ -5,13 +5,34 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::fuzzer::Fuzzer;
 use crate::hex;
 use crate::injector::Injector;
 use crate::output::CsvOutput;
+
+/// What a worker last said of itself, for the display. Overwritten in place: a reader
+/// gets the latest state, and neither side waits for the other longer than a copy takes.
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub range: String,
+    pub nb_insn: u64,
+    /// `Fuzzer::progress()`: the current instruction, and how far the search is.
+    pub progress: String,
+    /// Executions per second since the previous snapshot.
+    pub speed: u64,
+    pub general: BTreeMap<String, u64>,
+    pub updated: Option<Instant>,
+    pub done: bool,
+}
+
+pub type Status = Mutex<Snapshot>;
+
+/// Twice the rate of the display.
+const PUBLISH_EVERY: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 pub struct Stats {
@@ -36,6 +57,7 @@ pub fn run(
     fuzzer: &mut dyn Fuzzer,
     injector: &mut dyn Injector,
     stop: &AtomicBool,
+    status: &Status,
 ) -> io::Result<Stats> {
     let mut log = BufWriter::new(File::create(cfg.workdir.join(format!("worker_{id}.log")))?);
     let mut csv = CsvOutput::create(&cfg.workdir, id)?;
@@ -46,8 +68,10 @@ pub fn run(
     };
 
     writeln!(log, "Fuzzing range: {}", fuzzer.range_str())?;
+    status.lock().unwrap().range = fuzzer.range_str();
     let begin = Instant::now();
     let mut refresh_begin = begin;
+    let mut published = begin;
     let mut fuzz = || -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && cfg.max_insn.is_none_or(|max| stats.nb_insn < max) {
             let Some(insn) = fuzzer.current() else { break };
@@ -58,6 +82,17 @@ pub fn run(
                 writeln!(log, "[{index}]insn: {} | {speed} exec/sec", fuzzer.progress())?;
                 log.flush()?;
                 refresh_begin = Instant::now();
+            }
+            // on a timer, not every so many instructions: the display is as fresh at any speed
+            let since = published.elapsed();
+            if since >= PUBLISH_EVERY {
+                let mut snapshot = status.lock().unwrap();
+                snapshot.speed = ((index - snapshot.nb_insn) as f64 / since.as_secs_f64()) as u64;
+                snapshot.nb_insn = index;
+                snapshot.progress = fuzzer.progress();
+                snapshot.general.clone_from(&stats.general);
+                published = Instant::now();
+                snapshot.updated = Some(published);
             }
             if cfg.debug {
                 writeln!(log, "[{index}]Sending buffer {}", hex(insn))?;
@@ -84,6 +119,12 @@ pub fn run(
         Ok(())
     };
     let outcome = fuzz();
+    {
+        let mut snapshot = status.lock().unwrap();
+        snapshot.nb_insn = stats.nb_insn;
+        snapshot.general.clone_from(&stats.general);
+        snapshot.done = true;
+    }
 
     // the statistics and what was logged so far are kept, even after an error
     stats.total_seconds = begin.elapsed().as_secs_f64();

@@ -32,6 +32,14 @@ pub enum CoreType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Ui {
+    /// The live view on a terminal, plain messages otherwise.
+    Auto,
+    Tui,
+    Plain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum InjectorMode {
     Xenvm,
     /// Decode instead of executing: runs without Xen.
@@ -114,6 +122,10 @@ pub struct Config {
     /// Tunnel and CSV fuzzers: most prefixes an instruction starts with
     #[arg(long, env = "VMSIFTER_MAX_PREFIX_COUNT", default_value_t = 0)]
     pub max_prefix_count: usize,
+
+    /// What a run shows while the workers fuzz
+    #[arg(long, env = "VMSIFTER_UI", ignore_case = true, default_value = "auto")]
+    pub ui: Ui,
 
     /// Cores the workers run on
     #[arg(long, env = "VMSIFTER_CORE_TYPE", ignore_case = true, default_value = "pcore")]

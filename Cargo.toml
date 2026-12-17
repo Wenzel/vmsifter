@@ -21,3 +21,4 @@ iced-x86 = { version = "1.21", default-features = false, features = ["std", "dec
 hexpatch-keystone = { version = "0.9.4", optional = true }
 # std has no SOCK_SEQPACKET Unix sockets, and that is what the C injector speaks
 socket2 = { version = "0.6", features = ["all"] }
+ratatui = "0.30.2"
