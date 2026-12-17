@@ -55,7 +55,7 @@
     ansible.builtin.lineinfile:
       path: /etc/default/grub
       regexp: '^GRUB_CMDLINE_XEN_DEFAULT='
-      line: 'GRUB_CMDLINE_XEN_DEFAULT="console=vga dom0_mem=4096M hpet=legacy-replacement dom0_max_vcpus=8 dom0_vcpus_pin=1 ept=ad=0 iommu=no-sharept spec-ctrl=0 altp2m=1 xpti=0 loglvl=all guest_loglvl=all smt=0 vpmu=bts apicv=0 \"cpufreq=hwp:hdc=0;xen:performance,verbose\""'
+      line: 'GRUB_CMDLINE_XEN_DEFAULT="hap_1gb=false hap_2mb=false console=vga dom0_mem=4096M hpet=legacy-replacement dom0_max_vcpus=8 dom0_vcpus_pin=1 ept=ad=0 iommu=no-sharept spec-ctrl=0 altp2m=1 xpti=0 loglvl=all guest_loglvl=all smt=0 vpmu=bts apicv=0 \"cpufreq=hwp:hdc=0;xen:performance,verbose\""'
     become: true
 
   - name: Generate GRUB config
