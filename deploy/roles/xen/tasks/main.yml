@@ -106,3 +106,20 @@
       enabled: true
       state: restarted
       daemon_reload: true
+
+- name: Leave Dom0 where Xen puts it
+  when: xen_dom0_pcpus | length == 0
+  become: true
+  block:
+  - name: Disable the Dom0 pinning unit
+    ansible.builtin.systemd:
+      name: vmsifter-dom0-pin.service
+      enabled: false
+    # no such unit on a host that never had the list set
+    failed_when: false
+
+  # Dom0 goes back to the PCPUs of dom0_vcpus_pin at the next boot
+  - name: Remove the Dom0 pinning unit
+    ansible.builtin.file:
+      path: /etc/systemd/system/vmsifter-dom0-pin.service
+      state: absent
