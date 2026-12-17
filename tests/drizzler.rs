@@ -249,7 +249,7 @@ fn workers_run_every_test_on_a_drizzler_injector() {
         .env("VMSIFTER_FUZZER__DRIZZLER__SEED", "112")
         .env("VMSIFTER_INSN_BUF_SIZE", "100")
         .env("FAKE_MAX_CPU_ID", "3")
-        .args(["-m", "drizzler", "--smt", "true", "--jobs", "2"])
+        .args(["-m", "drizzler", "--jobs", "2"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

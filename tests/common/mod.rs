@@ -15,7 +15,15 @@ const XL: &str = r#"#!/bin/sh
 echo "xl $*" >> "$CALLS"
 case "$1" in
     domid) echo 7 ;;
-    info) echo "max_cpu_id             : ${FAKE_MAX_CPU_ID:-7}" ;;
+    info)
+        echo "cpu_topology           :"
+        echo "cpu:    core    socket     node"
+        cpu=0
+        while [ $cpu -le ${FAKE_MAX_CPU_ID:-7} ]; do echo "  $cpu: $cpu 0 0"; cpu=$((cpu + 1)); done
+        echo "numa_info              :" ;;
+    cpupool-list)
+        echo "Name               CPU list"
+        echo "Pool-0             0-${FAKE_MAX_CPU_ID:-7}" ;;
     vcpu-list)
         echo "Name ID VCPU CPU State Time(s) Affinity (Hard / Soft)"
         echo "Domain-0 0 0 0 r-- 1.0 all / all"
@@ -98,7 +106,7 @@ impl Differential<'_> {
         self.settings(&mut cmd);
         // PCPUs 2 to workers + 1
         cmd.env("FAKE_MAX_CPU_ID", (self.workers + 1).to_string());
-        cmd.args(["-m", self.mode, "--smt", "true", "--jobs", &self.workers.to_string()]);
+        cmd.args(["-m", self.mode, "--jobs", &self.workers.to_string()]);
         cmd.args(self.params.iter().flat_map(|param| ["-e", param]));
         let output = cmd.output().unwrap();
         assert!(

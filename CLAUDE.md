@@ -99,7 +99,7 @@ Each worker logs to `{workdir}/worker_{id}.log` and returns `worker::Stats` on c
 
 *XenVm* (`src/injector/xenvm.rs`):
 - **Once per run** (`XenVm::new`): creates a "parent" XTF test VM (`xl create -p`) and runs the C injector's `--setup` mode on it. The parent initializes registers with canary values (`0x1100 + offset`), and configures performance counters via a magic CPUID leaf (`0x13371337`). The parent VM is destroyed when the backend is dropped.
-- **Slots**: PCPUs from `xl info`, excluding Dom0's (`xl vcpu-list Domain-0`) and, unless `--smt true`, the odd ones.
+- **Slots**: one PCPU per core of the configured type (`--core-type pcore|ecore`, P-cores by default), from `xl info -n` (topology), `xl cpupool-list -c` (online CPUs) and `xl vcpu-list Domain-0` (cores to leave to Dom0). Xen boots with `smt=0`.
 - **Per worker** (`SocketInjector`): listens on `{workdir}/injector_{pcpu}.sock` and spawns the C injector with `--socket`, `--pin-cpu`, and `--mtf` (`--drizzler` for the Drizzler fuzzer). The C injector forks the parent VM using `xc_memshr_fork()` (lightweight COW clone) and pins the fork to the PCPU. Dropping the injector closes the socket: the C injector destroys its fork and exits.
 
 *Disasm* (`src/injector/disasm.rs`): decodes with iced-x86 instead of executing, and reports the VMEXIT the Xen injector would report for an instruction without side effect. No Xen needed.

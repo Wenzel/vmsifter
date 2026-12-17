@@ -4,6 +4,7 @@
 //! Xen backend: one parent XTF VM for the run, and per worker a C injector
 //! process (injector/main.c) that forks the parent and executes our instructions in the fork.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use socket2::{Domain, SockAddr, Socket, Type};
 
 use super::{Backend, Injector};
-use crate::config::{Config, FuzzerMode};
+use crate::config::{Config, CoreType, FuzzerMode};
 use crate::result::{ExecResult, MSG_SIZE};
 
 /// Given to a new injector to connect to our socket.
@@ -81,25 +82,59 @@ fn rename_vm(xl_cfg: &str, suffix: &str) -> Option<(String, String)> {
     Some((lines.join("\n"), name?))
 }
 
-/// PCPUs injectors can use, from `xl info` and `xl vcpu-list Domain-0`:
-/// not Dom0's, and without SMT only the even ones.
-fn available_pcpus(xl_info: &str, dom0_vcpus: &str, smt: bool) -> Option<Vec<u32>> {
-    let max_cpu_id: u32 = xl_info
+/// PCPUs injectors can use: one per core of the wanted type, and no core Dom0 runs on.
+/// A second thread on a core would pollute the results: Xen is booted with smt=0, which
+/// leaves it offline, and when it is not only the first thread of a core is used.
+///
+/// From `xl info -n` (the core of each CPU, offline ones included), `xl cpupool-list -c`
+/// (the online CPUs) and `xl vcpu-list Domain-0`.
+fn available_pcpus(topology: &str, pools: &str, dom0_vcpus: &str, core_type: CoreType) -> Vec<u32> {
+    // "cpu_topology :", "cpu: core socket node", then one line per CPU: "  0: 0 0 0"
+    let mut cores: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    for line in topology
         .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(key, _)| key.trim() == "max_cpu_id")
-        .and_then(|(_, value)| value.trim().parse().ok())?;
+        .skip_while(|line| !line.starts_with("cpu_topology"))
+        .skip(2)
+    {
+        let Some((cpu, core_socket)) = line.split_once(':') else {
+            break;
+        };
+        let mut ids = core_socket.split_whitespace().map(str::parse::<u32>);
+        let (Ok(cpu), Some(Ok(core)), Some(Ok(socket))) = (cpu.trim().parse(), ids.next(), ids.next()) else {
+            break;
+        };
+        cores.entry((socket, core)).or_default().push(cpu);
+    }
+    // header, then: Name CPU-list, the list being "0,2,4-7"
+    let online: Vec<u32> = pools
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().last())
+        .flat_map(|list| list.split(','))
+        .filter_map(|range| {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            Some(first.parse::<u32>().ok()?..=last.parse().ok()?)
+        })
+        .flatten()
+        .collect();
     // header, then: Name ID VCPU CPU State Time(s) Affinity
     let dom0: Vec<u32> = dom0_vcpus
         .lines()
         .skip(1)
         .filter_map(|line| line.split_whitespace().nth(3)?.parse().ok())
         .collect();
-    Some(
-        (0..=max_cpu_id)
-            .filter(|cpu| !dom0.contains(cpu) && (smt || cpu % 2 == 0))
-            .collect(),
-    )
+    // shortcut: a hybrid CPU is told by its cores with two threads (P) next to cores with
+    // one (E), so with hyperthreading disabled in the firmware its E-cores count as P-cores;
+    // read the core type of each CPU (CPUID leaf 0x1a) when that has to work.
+    let hybrid = cores.values().any(|cpus| cpus.len() == 1) && cores.values().any(|cpus| cpus.len() > 1);
+    let mut pcpus: Vec<u32> = cores
+        .values()
+        .filter(|cpus| (hybrid && cpus.len() == 1) == (core_type == CoreType::Ecore))
+        .filter(|cpus| !cpus.iter().any(|cpu| dom0.contains(cpu)))
+        .filter_map(|cpus| cpus.iter().copied().filter(|cpu| online.contains(cpu)).min())
+        .collect();
+    pcpus.sort_unstable();
+    pcpus
 }
 
 pub struct XenVm {
@@ -171,14 +206,21 @@ impl XenVm {
 
 impl Backend for XenVm {
     fn slots(&self, jobs: usize) -> io::Result<Vec<u32>> {
-        let info = stdout_of(Command::new("xl").arg("info"))?;
+        let topology = stdout_of(Command::new("xl").args(["info", "-n"]))?;
+        let pools = stdout_of(Command::new("xl").args(["cpupool-list", "-c"]))?;
         let dom0 = stdout_of(Command::new("xl").args(["vcpu-list", "Domain-0"]))?;
         let mut pcpus = available_pcpus(
-            &String::from_utf8_lossy(&info),
+            &String::from_utf8_lossy(&topology),
+            &String::from_utf8_lossy(&pools),
             &String::from_utf8_lossy(&dom0),
-            self.cfg.smt,
-        )
-        .ok_or_else(|| io::Error::other("no max_cpu_id in the output of xl info"))?;
+            self.cfg.core_type,
+        );
+        if pcpus.is_empty() {
+            return Err(io::Error::other(format!(
+                "no {:?} is free for a worker (xl info -n, xl cpupool-list -c, xl vcpu-list Domain-0)",
+                self.cfg.core_type
+            )));
+        }
         let used = jobs.min(pcpus.len());
         eprintln!("PCPU available: {} <=> Max jobs: {jobs} => {used}", pcpus.len());
         // the last ones, like the Python version
@@ -298,13 +340,40 @@ mod tests {
     }
 
     #[test]
-    fn pcpus_exclude_dom0_and_smt_siblings() {
-        let info = "host                   : xen\nnr_cpus                : 8\nmax_cpu_id             : 7\n";
+    fn pcpus_are_one_per_core_of_the_wanted_type_without_dom0() {
+        // `threads` CPUs on each core, in the order of their numbers
+        let topology = |threads: &[u32]| {
+            let mut out =
+                "nr_cpus                : 8\ncpu_topology           :\ncpu:    core    socket     node\n".to_string();
+            let mut cpu = 0;
+            for (core, &n) in threads.iter().enumerate() {
+                for _ in 0..n {
+                    out += &format!("{cpu:>3}:{core:>8}        0        0\n");
+                    cpu += 1;
+                }
+            }
+            // numbered lines as well, which are not CPUs
+            out + "numa_info              :\nnode:    memsize    memfree    distances\n   0:     65536      1024      10\n"
+        };
+        let pools = |cpus: &str| format!("Name               CPU list\nPool-0             {cpus}\n");
         let dom0 = "Name                                ID  VCPU   CPU State   Time(s) Affinity (Hard / Soft)\n\
                     Domain-0                             0     0    0   r--      12.3  all / all\n\
-                    Domain-0                             0     1    1   -b-       9.9  all / all\n";
-        assert_eq!(available_pcpus(info, dom0, false), Some(vec![2, 4, 6]));
-        assert_eq!(available_pcpus(info, dom0, true), Some(vec![2, 3, 4, 5, 6, 7]));
-        assert_eq!(available_pcpus("nr_cpus : 8", dom0, true), None);
+                    Domain-0                             0     1    2   -b-       9.9  all / all\n";
+
+        // hybrid, smt=0: P-cores are 0-1, 2-3, 4-5, 6-7 with their odd CPU offline, E-cores 8 to 11
+        let hybrid = topology(&[2, 2, 2, 2, 1, 1, 1, 1]);
+        let online = pools("0,2,4,6,8,9,10,11");
+        assert_eq!(available_pcpus(&hybrid, &online, dom0, CoreType::Pcore), [4, 6]);
+        assert_eq!(available_pcpus(&hybrid, &online, dom0, CoreType::Ecore), [8, 9, 10, 11]);
+
+        // SMT left on: still one CPU per core, and not the core Dom0 has a thread of
+        let smt = topology(&[2, 2, 2, 2]);
+        assert_eq!(available_pcpus(&smt, &pools("0-7"), dom0, CoreType::Pcore), [4, 6]);
+        assert_eq!(available_pcpus(&smt, &pools("0-7"), dom0, CoreType::Ecore), []);
+
+        // one thread per core everywhere: no E-core to tell apart
+        let flat = topology(&[1, 1, 1, 1]);
+        assert_eq!(available_pcpus(&flat, &pools("0-3"), dom0, CoreType::Pcore), [1, 3]);
+        assert_eq!(available_pcpus(&flat, &pools("0-3"), dom0, CoreType::Ecore), []);
     }
 }

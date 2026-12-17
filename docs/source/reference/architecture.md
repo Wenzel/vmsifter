@@ -13,7 +13,7 @@ VMSifter uses a two-tier architecture: a **Rust crate** (`src/`) for orchestrati
 1. Parses the configuration (`src/config.rs`), creates the workdir, writes `config.txt` (the settings, with the seed of the run) and `cpuinfo`
 2. Installs a SIGINT/SIGTERM handler setting a stop flag the workers check
 3. Creates the injector backend (`injector::backend()`); with Xen, this creates the parent VM
-4. Asks the backend for the slots workers can run on (`Backend::slots()`): with Xen, the available physical CPUs (PCPUs), excluding those allocated to Dom0 and optionally filtering SMT siblings
+4. Asks the backend for the slots workers can run on (`Backend::slots()`): with Xen, the available physical CPUs (PCPUs), one per core of the configured type (`core_type`), excluding the cores Dom0 runs on
 5. Creates one injector per slot (`Backend::injector()`), one after the other
 6. Spawns one worker thread per injector, each creating its own fuzzer (`fuzzer::new(cfg, seed, id, nb_workers)`), which takes its share of the search space
 7. On completion: prints the statistics of each worker. The injectors are dropped with their worker thread, the backend after them: forks, then the parent VM, are destroyed on every path out, CTRL-C and errors included
@@ -378,9 +378,14 @@ flowchart TD
 
 ## CPU Allocation
 
-1. Query Xen via `xl info` for the highest CPU number (`max_cpu_id`)
-2. Query `xl vcpu-list Domain-0` for the CPUs Dom0's VCPUs run on
-3. Available = all CPUs - Dom0's
-4. If `smt` is false in config: filter out odd-numbered CPUs (keep physical cores only)
-5. The last `jobs` available CPUs are used, one worker each
-6. Each VM fork is pinned to its assigned PCPU by the C injector via `xl vcpu-pin --ignore-global-affinity-masks`
+Two threads of one core share its execution resources, and the P-cores and E-cores of a hybrid CPU are different microarchitectures: both would pollute the results. Xen is booted with `smt=0`, and a run uses one CPU per core, on one type of core.
+
+1. Query `xl info -n` for the topology: the core of each CPU, offline ones included
+2. Query `xl cpupool-list -c` for the online CPUs: with `smt=0`, the second thread of a core stays offline
+3. Query `xl vcpu-list Domain-0` for the CPUs Dom0's VCPUs run on
+4. Tell the cores apart: on a hybrid CPU, the P-cores are the cores with two threads and the E-cores the ones with a single thread. Any other CPU only has P-cores
+5. Available = the first online CPU of each core of the configured type (`core_type`, P-cores by default), without the cores Dom0 runs on
+6. The last `jobs` available CPUs are used, one worker each
+7. Each VM fork is pinned to its assigned PCPU by the C injector via `xl vcpu-pin --ignore-global-affinity-masks`
+
+A hybrid CPU whose hyperthreading is disabled in the firmware has one thread on every core: its E-cores are then taken for P-cores.

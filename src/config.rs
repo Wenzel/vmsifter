@@ -22,6 +22,15 @@ pub enum FuzzerMode {
     Drizzler,
 }
 
+/// The cores of a hybrid CPU are not the same CPU: a run uses one kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CoreType {
+    /// Performance cores; every core of a CPU that is not hybrid.
+    Pcore,
+    /// Efficiency cores.
+    Ecore,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum InjectorMode {
     Xenvm,
@@ -106,9 +115,9 @@ pub struct Config {
     #[arg(long, env = "VMSIFTER_MAX_PREFIX_COUNT", default_value_t = 0)]
     pub max_prefix_count: usize,
 
-    /// Also use the odd PCPUs (SMT siblings)
-    #[arg(long, env = "VMSIFTER_SMT", default_value_t = false, action = ArgAction::Set)]
-    pub smt: bool,
+    /// Cores the workers run on
+    #[arg(long, env = "VMSIFTER_CORE_TYPE", ignore_case = true, default_value = "pcore")]
+    pub core_type: CoreType,
 
     /// Seed of the random fuzzer [default: random, logged]
     #[arg(long, env = "VMSIFTER_SEED")]

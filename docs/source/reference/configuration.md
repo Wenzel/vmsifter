@@ -17,7 +17,7 @@ Nested names are written with a double underscore (`VMSIFTER_X86__EXEC_MODE`). T
 Boolean variables:
 
 - `VMSIFTER_DEBUG`, `VMSIFTER_CSV_LOG_DIFF_ONLY` and `VMSIFTER_FUZZER__DRIZZLER__AGGRESSIVE` belong to options without a value (`--debug`). As variables they are off when empty or one of `0`, `false`, `no`, `off`, `n`, `f`, and on with any other value.
-- `--smt`, `--sse`, `--syscall` and `--fpu-emulation` take a value, `true` or `false`, on the command line (`--smt true`) and in their variable.
+- `--sse`, `--syscall` and `--fpu-emulation` take a value, `true` or `false`, on the command line (`--sse false`) and in their variable.
 
 The settings of a run, with its seed, are written to `config.txt` in the [workdir](#workdir).
 
@@ -144,19 +144,19 @@ Option: `--extra-byte` — Variable: `VMSIFTER_EXTRA_BYTE`
 
 Default: `0`
 
-### `smt`
+### `core_type`
 
-Option: `--smt <true|false>` — Variable: `VMSIFTER_SMT`
+Option: `--core-type <pcore|ecore>` — Variable: `VMSIFTER_CORE_TYPE`
 
-Whether to also use the odd-numbered PCPUs (SMT siblings). When `false`, they are excluded from the PCPUs available to injectors.
+The type of core the workers run on. The P-cores and E-cores of a hybrid CPU are different microarchitectures, so a run uses one type. A CPU that is not hybrid only has P-cores.
+
+Workers get one PCPU per core: see [CPU allocation](architecture.md#cpu-allocation).
 
 :::{Note}
-Xen returns an "Invalid argument" when trying to pin an SMT PCPU to an injector VM.
-
-This is likely bug, so we must filter this in VMSifter.
+Xen is expected to boot with `smt=0`, so that nothing runs on the second thread of a core while an instruction executes on the first.
 :::
 
-Default: `false`
+Default: `pcore`
 
 ### `completion_rate_precision`
 
