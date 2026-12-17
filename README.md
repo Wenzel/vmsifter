@@ -62,6 +62,13 @@ sudo mv /etc/grub.d/20_linux_xen /etc/grub.d/09_linux_xen
 sudo update-grub
 ```
 
+`smt=0` is required: VMSifter refuses to run with two threads of a core online.
+
+VMSifter leaves alone the cores Dom0 runs on, and `dom0_vcpus_pin` puts Dom0 on the first PCPUs:
+on a hybrid CPU, P-cores. To fuzz on every P-core, move Dom0 to E-cores after boot
+(`xl vcpu-pin Domain-0 <vcpu> <pcpu>` for each VCPU). The Ansible role installs a systemd unit
+doing so, `vmsifter-dom0-pin.service`, when `xen_dom0_pcpus` is set.
+
 ### VMSifter
 
 VMSifter is a Rust crate at the root of the repository (binaries `vmsifter` and `csvdiff`),

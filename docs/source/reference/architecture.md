@@ -389,3 +389,5 @@ Two threads of one core share its execution resources, and the P-cores and E-cor
 7. Each VM fork is pinned to its assigned PCPU by the C injector via `xl vcpu-pin --ignore-global-affinity-masks`
 
 A hybrid CPU whose hyperthreading is disabled in the firmware has one thread on every core: its E-cores are then taken for P-cores.
+
+Xen pins Dom0 on the first PCPUs (`dom0_vcpus_pin`), which are P-cores on a hybrid CPU. To leave every P-core to the workers, Dom0 is moved to E-cores after boot with `xl vcpu-pin`: the `xen` Ansible role installs `vmsifter-dom0-pin.service` for that (`xen_dom0_pcpus`).
