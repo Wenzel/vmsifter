@@ -153,7 +153,7 @@ The type of core the workers run on. The P-cores and E-cores of a hybrid CPU are
 Workers get one PCPU per core: see [CPU allocation](architecture.md#cpu-allocation).
 
 :::{Note}
-Xen is expected to boot with `smt=0`, so that nothing runs on the second thread of a core while an instruction executes on the first.
+Xen has to boot with `smt=0`, so that nothing runs on the second thread of a core while an instruction executes on the first. VMSifter refuses to start when two threads of a core are online.
 :::
 
 Default: `pcore`

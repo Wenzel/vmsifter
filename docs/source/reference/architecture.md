@@ -381,10 +381,10 @@ flowchart TD
 Two threads of one core share its execution resources, and the P-cores and E-cores of a hybrid CPU are different microarchitectures: both would pollute the results. Xen is booted with `smt=0`, and a run uses one CPU per core, on one type of core.
 
 1. Query `xl info -n` for the topology: the core of each CPU, offline ones included
-2. Query `xl cpupool-list -c` for the online CPUs: with `smt=0`, the second thread of a core stays offline
+2. Query `xl cpupool-list -c` for the online CPUs: with `smt=0`, the second thread of a core stays offline. Two CPUs online on one core is a fatal error: SMT is enabled
 3. Query `xl vcpu-list Domain-0` for the CPUs Dom0's VCPUs run on
 4. Tell the cores apart: on a hybrid CPU, the P-cores are the cores with two threads and the E-cores the ones with a single thread. Any other CPU only has P-cores
-5. Available = the first online CPU of each core of the configured type (`core_type`, P-cores by default), without the cores Dom0 runs on
+5. Available = the online CPU of each core of the configured type (`core_type`, P-cores by default), without the cores Dom0 runs on
 6. The last `jobs` available CPUs are used, one worker each
 7. Each VM fork is pinned to its assigned PCPU by the C injector via `xl vcpu-pin --ignore-global-affinity-masks`
 

@@ -24,15 +24,20 @@ fn xl_calls(host: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The parent VM was created, and destroying it is the last thing done.
+/// The host was checked, then the parent VM created, and destroying it is the last thing done.
 fn assert_parent_lifecycle(host: &Path) {
     let calls = xl_calls(host);
     assert_eq!(
-        calls[0],
-        format!("xl create -p {}", host.join("workdir/parent_vm.cfg").display()),
+        calls[..4],
+        [
+            "xl info -n",
+            "xl cpupool-list -c",
+            "xl vcpu-list Domain-0",
+            &format!("xl create -p {}", host.join("workdir/parent_vm.cfg").display()),
+        ],
         "{calls:?}"
     );
-    let name = calls[1].strip_prefix("xl domid ").unwrap();
+    let name = calls[4].strip_prefix("xl domid ").unwrap();
     assert!(name.starts_with("test-hvm32-vmsifter-") && name.len() > 30, "{name}");
     assert_eq!(*calls.last().unwrap(), format!("xl destroy {name}"), "{calls:?}");
     assert_eq!(calls.iter().filter(|c| c.starts_with("xl destroy")).count(), 1);
