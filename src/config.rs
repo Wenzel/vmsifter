@@ -123,6 +123,11 @@ pub struct Config {
     #[arg(long, env = "VMSIFTER_MAX_PREFIX_COUNT", default_value_t = 0)]
     pub max_prefix_count: usize,
 
+    /// Tunnel fuzzer: split the first bytes once between the workers, as the Python version
+    /// did, instead of sharing a list of entries
+    #[arg(long, env = "VMSIFTER_TUNNEL_FIXED_SPLIT", value_parser = FalseyValueParser::new())]
+    pub tunnel_fixed_split: bool,
+
     /// What a run shows while the workers fuzz
     #[arg(long, env = "VMSIFTER_UI", ignore_case = true, default_value = "auto")]
     pub ui: Ui,

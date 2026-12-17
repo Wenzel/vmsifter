@@ -3,7 +3,8 @@
 
 use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::{env, fs, thread};
 
 use clap::Parser;
@@ -53,15 +54,18 @@ fn run(cfg: &Config) -> io::Result<()> {
     let backend = injector::backend(cfg, &STOP)?;
     let slots = backend.slots(jobs)?;
     // A wrong fuzzer setting is reported before a parent VM is created for nothing. For the
-    // tunnel, each worker: its start depends on its share of the search space.
+    // tunnel, each worker: with a fixed split, its start depends on its share of the search space.
     let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel {
         slots.len()
     } else {
         1
     };
     for worker in 0..checked {
-        fuzzer::new(cfg, seed, worker, slots.len())?;
+        // a counter of its own: no entry of the run is taken
+        fuzzer::new(cfg, seed, worker, slots.len(), &Arc::default())?;
     }
+    // all that the tunnels of the workers share: the number of the next entry to search
+    let next_entry = &Arc::new(AtomicU64::new(0));
     // one after the other: Xen forks the parent VM for each of them
     let injectors = slots
         .iter()
@@ -85,7 +89,7 @@ fn run(cfg: &Config) -> io::Result<()> {
                 eprintln!("Assign Worker ID {id} => slot {slot}");
                 s.spawn(move || {
                     // a fuzzer that cannot start is an end as well, for who watches the workers
-                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers)
+                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers, next_entry)
                         .inspect_err(|e| status.lock().unwrap().end = Some(worker::End::Failed(e.to_string())))?;
                     // the injector is dropped with this thread: stopped before the backend goes
                     worker::run(id, cfg, &mut *fuzzer, &mut *injector, &STOP, status)

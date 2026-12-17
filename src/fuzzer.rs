@@ -4,6 +4,8 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Lines};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use crate::config::{Config, FuzzerMode};
 use crate::output::CsvOutput;
@@ -45,10 +47,18 @@ pub trait Fuzzer: Send {
     }
 }
 
-/// The fuzzer of `worker`, one of `nb_workers` sharing the search space.
-pub fn new(cfg: &Config, seed: u64, worker: usize, nb_workers: usize) -> io::Result<Box<dyn Fuzzer>> {
+/// The fuzzer of `worker`, one of `nb_workers` sharing the search space. `next_entry` is all
+/// the tunnels of a run share: the number of the next entry to search.
+pub fn new(
+    cfg: &Config,
+    seed: u64,
+    worker: usize,
+    nb_workers: usize,
+    next_entry: &Arc<AtomicU64>,
+) -> io::Result<Box<dyn Fuzzer>> {
     Ok(match cfg.fuzzer_mode {
-        FuzzerMode::Tunnel => Box::new(tunnel::Tunnel::for_worker(cfg, worker, nb_workers)?),
+        FuzzerMode::Tunnel if cfg.tunnel_fixed_split => Box::new(tunnel::Tunnel::for_worker(cfg, worker, nb_workers)?),
+        FuzzerMode::Tunnel => Box::new(tunnel::Tunnel::from_entries(cfg, Arc::clone(next_entry))?),
         FuzzerMode::Random => Box::new(Random::new(seed, worker, cfg.insn_buf_size)),
         FuzzerMode::Csv => {
             let path = cfg

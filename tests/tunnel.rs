@@ -6,10 +6,11 @@
 //!
 //!     VMSIFTER_PYTHON=/path/to/python cargo test --release --test tunnel -- --ignored --nocapture
 
+use std::process::{self, Command};
 use std::{env, fs};
 
 mod common;
-use common::{fake_host, lines, Differential};
+use common::{fake_host, lines, Differential, VMSIFTER};
 
 #[derive(Clone, Copy)]
 struct Scenario {
@@ -224,7 +225,94 @@ fn same_as_python() {
     }
 }
 
-/// Without Python: 3 workers search each their own range, in order, until its end.
+/// The rows of a whole search with the disassembler, 32-bit, sorted: whatever worker logged them.
+fn disasm_rows(test: &str, jobs: usize, args: &[&str]) -> Vec<String> {
+    let workdir = env::temp_dir().join(format!("vmsifter-test-{test}-{jobs}-{}", process::id()));
+    let output = Command::new(VMSIFTER)
+        .args(["-i", "DISASM", "-m", "TUNNEL", "--jobs", &jobs.to_string(), "--workdir"])
+        .arg(&workdir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{test}, {jobs} workers: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut rows = vec![];
+    for id in 0..jobs {
+        let log = fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
+        assert!(log.contains("Fuzzing complete."), "{log}");
+        for file in ["results", "invalid_instructions"] {
+            rows.extend(lines(&workdir.join(format!("{file}_{id}.csv"))).into_iter().skip(1));
+        }
+    }
+    rows.sort_unstable();
+    fs::remove_dir_all(workdir).unwrap();
+    rows
+}
+
+/// Each entry is a search of its own, by whichever worker is free: the rows of a run do not
+/// depend on the number of workers.
+#[test]
+fn same_rows_whatever_the_number_of_workers() {
+    for (test, args) in [
+        // short buffers: the whole search takes seconds
+        ("entries-no-prefix", &["--insn-buf-size", "6"][..]),
+        ("entries-prefix", &["--insn-buf-size", "4", "--max-prefix-count", "1"]),
+    ] {
+        let alone = disasm_rows(test, 1, args);
+        assert!(alone.len() > 10_000, "{test}: {} rows", alone.len());
+        for jobs in [4, 8] {
+            // not assert_eq: thousands of rows
+            assert!(disasm_rows(test, jobs, args) == alone, "{test}: {jobs} workers");
+        }
+    }
+}
+
+#[test]
+fn more_workers_than_entries_is_not_an_error() {
+    // every byte is a prefix but fe and ff: 2 entries
+    let prefixes = format!("{:?}", (0x00..=0xFDu8).collect::<Vec<_>>());
+    let args = ["--prefix", &prefixes];
+    let alone = disasm_rows("entries-few", 1, &args);
+    assert!(alone.len() > 100, "{} rows", alone.len());
+    assert!(disasm_rows("entries-few", 8, &args) == alone);
+}
+
+/// Every instruction run starts with an entry: no more prefixes than asked, then a byte that is not one.
+#[test]
+fn no_instruction_is_a_prefix_alone_or_has_too_many() {
+    let host = fake_host("tunnel-prefixes");
+    let output = common::vmsifter(&host)
+        .args(["-m", "TUNNEL", "--jobs", "3", "--max-prefix-count", "1"])
+        .args(["--prefix", "[0x26, 0x66]"])
+        .env("FAKE_MAX_CPU_ID", "4")
+        .env("DUMMY_INJECTOR_MODEL", "hash:11:2")
+        .env("DUMMY_INJECTOR_TRACE", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut first_bytes = vec![];
+    for pcpu in 2..5 {
+        for insn in lines(&host.join(format!("workdir/injector_{pcpu}.sock.trace"))) {
+            let prefixes = insn
+                .as_bytes()
+                .chunks(2)
+                .take_while(|byte| [b"26", b"66"].contains(&&[byte[0], byte[1]]))
+                .count();
+            assert!(prefixes <= 1 && 2 * prefixes < insn.len(), "{insn}");
+            first_bytes.push(insn[..2 * prefixes + 2].to_string());
+        }
+    }
+    // each of the 254 opcodes, with no prefix and behind each of the 2
+    first_bytes.sort_unstable();
+    first_bytes.dedup();
+    assert_eq!(first_bytes.len(), 3 * 254);
+    fs::remove_dir_all(host).unwrap();
+}
+
+/// Without Python, the fixed split: 3 workers search each their own range, in order, until its end.
 #[test]
 fn workers_share_the_space_and_finish() {
     let scenario = SCENARIOS.iter().find(|s| s.name == "hash-complete-3").unwrap();

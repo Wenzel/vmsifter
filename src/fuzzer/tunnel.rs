@@ -3,11 +3,17 @@
 
 //! The tunnel algorithm: a systematic search of the instruction space.
 //!
-//! Port of vmsifter/fuzzer/tunnel.py, kept decision for decision: given the same
-//! results, it sends the same instructions and logs the same rows.
+//! The workers take the entries of one list, each entry a search of its own: the rows of a
+//! campaign do not depend on the number of workers.
+//!
+//! With a fixed split (`--tunnel-fixed-split`), a port of vmsifter/fuzzer/tunnel.py, kept
+//! decision for decision: given the same results, it sends the same instructions and logs
+//! the same rows.
 
 use std::io;
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use super::Fuzzer;
 use crate::config::Config;
@@ -33,12 +39,82 @@ pub fn partition(nb_parts: usize, start: u8, end: u8) -> io::Result<Vec<(u8, u8)
         .collect())
 }
 
+/// What a campaign searches, in the order the workers take it: every chain of `min_prefix_count`
+/// to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode.
+/// Shorter chains first, then chains and opcodes in ascending order.
+/// The list is not stored: entry `n` is computed from `n`.
+pub struct Entries {
+    prefixes: Vec<u8>,
+    /// Every byte that is not a prefix.
+    opcodes: Vec<u8>,
+    /// Length of the shortest chains.
+    min: usize,
+    count: u64,
+}
+
+impl Entries {
+    pub fn new(cfg: &Config) -> io::Result<Self> {
+        let mut prefixes = cfg.prefix.0.clone();
+        prefixes.dedup();
+        let opcodes: Vec<u8> = (0..=0xFF).filter(|byte| !prefixes.contains(byte)).collect();
+        // an entry has to fit in the buffer
+        let max = cfg.max_prefix_count.min(cfg.insn_buf_size as usize - 1);
+        let nb_prefixes = prefixes.len() as u64;
+        let count = (cfg.min_prefix_count..=max)
+            .try_fold(0u64, |chains, len| {
+                chains.checked_add(nb_prefixes.checked_pow(len as u32)?)
+            })
+            .and_then(|chains| chains.checked_mul(opcodes.len() as u64))
+            .ok_or_else(|| io::Error::other("Tunnel: too many entries, decrease MAX_PREFIX_COUNT"))?;
+        if count == 0 {
+            return Err(io::Error::other(format!(
+                "Tunnel: nothing to search with {} to {} prefix(es) out of {nb_prefixes} in a buffer of {} bytes",
+                cfg.min_prefix_count, cfg.max_prefix_count, cfg.insn_buf_size
+            )));
+        }
+        Ok(Self {
+            prefixes,
+            opcodes,
+            min: cfg.min_prefix_count,
+            count,
+        })
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Write entry `n` at the start of `buf`: its prefixes, then its opcode. Returns its length.
+    fn write(&self, n: u64, buf: &mut [u8]) -> usize {
+        debug_assert!(n < self.count);
+        let (nb_prefixes, nb_opcodes) = (self.prefixes.len() as u64, self.opcodes.len() as u64);
+        // the number of its chain among all of them, then among those of its length
+        let mut chain = n / nb_opcodes;
+        let mut len = self.min;
+        let mut same_len = nb_prefixes.pow(len as u32);
+        while chain >= same_len {
+            chain -= same_len;
+            len += 1;
+            same_len *= nb_prefixes;
+        }
+        // chains are in the order of their bytes: the prefixes are the digits of that number
+        for byte in buf[..len].iter_mut().rev() {
+            *byte = self.prefixes[(chain % nb_prefixes) as usize];
+            chain /= nb_prefixes;
+        }
+        buf[len] = self.opcodes[(n % nb_opcodes) as usize];
+        len + 1
+    }
+}
+
 pub struct Tunnel {
     buf: Vec<u8>,
     len: usize,
     /// Index of the byte being incremented.
     marker: usize,
-    /// Last first byte of the search, included.
+    /// Index of the first byte the search changes: 0, or the opcode of an entry, behind its prefixes.
+    first: usize,
+    /// Last value of that byte in the search, included.
     end_first_byte: u8,
     previous_length: usize,
     /// The marker byte is searched as two 4-bit columns, the "tunnels": how many times each was skipped ahead.
@@ -57,6 +133,11 @@ pub struct Tunnel {
     precision: usize,
     /// Their values at 0% and at 100%.
     completion: (u64, u64),
+    /// The list the search takes its entries from, and the number of the next one, shared by
+    /// the workers. `None`: a fixed split.
+    entries: Option<(Entries, Arc<AtomicU64>)>,
+    /// Number of the entry being searched.
+    entry: u64,
 }
 
 impl Tunnel {
@@ -90,6 +171,7 @@ impl Tunnel {
             buf,
             len: start.len(),
             marker,
+            first: 0,
             end_first_byte,
             previous_length: start.len(),
             split_left: 0,
@@ -101,10 +183,46 @@ impl Tunnel {
             mode_prefix: cfg.prefix.0.clone(),
             prefix_range: cfg.min_prefix_count..=cfg.max_prefix_count,
             precision,
+            entries: None,
+            entry: 0,
         })
     }
 
-    /// The part of the whole search space that `worker` gets out of `nb_workers`.
+    /// Search the entries of the list one after the other, each time the `next` one no worker has taken.
+    pub fn from_entries(cfg: &Config, next: Arc<AtomicU64>) -> io::Result<Self> {
+        let entries = Entries::new(cfg)?;
+        // any start will do: next_search() sets the one of each entry
+        let mut tunnel = Self::new(&vec![0; cfg.insn_buf_size as usize], 0, 0, cfg)?;
+        tunnel.entries = Some((entries, next));
+        tunnel.next_search();
+        Ok(tunnel)
+    }
+
+    /// The search is over: start on the next entry, with no previous result. Done without a
+    /// list, or at the end of it.
+    fn next_search(&mut self) {
+        let taken = self.entries.as_ref().and_then(|(entries, next)| {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            (n < entries.count()).then(|| (n, entries.write(n, &mut self.buf)))
+        });
+        let Some((n, len)) = taken else {
+            self.done = true;
+            return;
+        };
+        self.buf[len..].fill(0);
+        self.entry = n;
+        self.len = len;
+        self.marker = len - 1;
+        self.first = len - 1;
+        self.end_first_byte = self.buf[len - 1];
+        self.previous_length = len;
+        self.split_left = 0;
+        self.split_right = 0;
+        self.kind = None;
+    }
+
+    /// The fixed split, the search of the Python version: the part of the whole search space
+    /// that `worker` gets out of `nb_workers`.
     pub fn for_worker(cfg: &Config, worker: usize, nb_workers: usize) -> io::Result<Self> {
         let mut start = vec![0; cfg.insn_buf_size as usize];
         if cfg.min_prefix_count != 0 {
@@ -162,12 +280,12 @@ impl Tunnel {
         }
     }
 
-    /// Move to the next instruction. False, and `done`, when the search space is exhausted.
+    /// Move to the next instruction. False when the search is over: `done`, or on the next entry.
     fn increment_last_byte(&mut self) -> bool {
         loop {
             // end_first_byte is inclusive: stop only once that first byte itself is used up
-            if self.marker == 0 && self.buf[0] >= self.end_first_byte {
-                self.done = true;
+            if self.marker == self.first && self.buf[self.first] >= self.end_first_byte {
+                self.next_search();
                 return false;
             }
             if self.buf[self.marker] == 0xFF {
@@ -223,7 +341,7 @@ impl Fuzzer for Tunnel {
         } else {
             // complete instruction
             let len = self.len;
-            if len > 1 && self.buf[len - 1] == 0 && len as u32 != res.insn_length {
+            if len > self.first + 1 && self.buf[len - 1] == 0 && len as u32 != res.insn_length {
                 // the CPU did not use the whole of it: retry one byte shorter
                 self.backwards = true;
                 self.last_complete = Some((len, res.clone()));
@@ -236,14 +354,17 @@ impl Fuzzer for Tunnel {
             self.increment_last_byte();
         }
         // no strict equality: the search skips a few bytes ahead sometimes (see update_marker)
-        if self.buf[0] > self.end_first_byte {
-            self.done = true;
+        if self.buf[self.first] > self.end_first_byte {
+            self.next_search();
         }
         Ok(())
     }
 
     fn range_str(&self) -> String {
-        format!("[0x{}-0x{:02x}]", hex(&self.buf[..self.len]), self.end_first_byte)
+        match &self.entries {
+            Some((entries, _)) => format!("{} entries", entries.count()),
+            None => format!("[0x{}-0x{:02x}]", hex(&self.buf[..self.len]), self.end_first_byte),
+        }
     }
 
     fn marker(&self) -> Option<usize> {
@@ -253,6 +374,10 @@ impl Fuzzer for Tunnel {
     fn completion(&self) -> Option<f64> {
         if self.done {
             return Some(100.0);
+        }
+        if let Some((entries, _)) = &self.entries {
+            // the entries before this one, out of the whole list
+            return Some(self.entry as f64 * 100.0 / entries.count() as f64);
         }
         let (first, last) = self.completion;
         let current = leading(&self.buf[..self.len], self.precision);
@@ -564,6 +689,171 @@ mod tests {
         assert_eq!(tunnel.completion(), Some(0.0));
         tunnel.buf[1] = 0xC0;
         assert_eq!(tunnel.completion(), Some(50.0));
+    }
+
+    fn entry(entries: &Entries, n: u64) -> Vec<u8> {
+        let mut buf = [0; 15];
+        let len = entries.write(n, &mut buf);
+        buf[..len].to_vec()
+    }
+
+    /// The list of issue #10, 32-bit: `00 01 ... 25 27 ... ff | 26 00 26 01 ... 26 ff | 2e 00 ... | 26 26 00 ...`
+    #[test]
+    fn entries_are_computed_from_their_number() {
+        // no prefix unless asked for
+        assert_eq!(Entries::new(&config()).unwrap().count(), 245);
+        let up_to = |max: &str| Entries::new(&Config::parse_from(["vmsifter", "--max-prefix-count", max])).unwrap();
+        assert_eq!(up_to("1").count(), 2_940);
+        let entries = up_to("2");
+        assert_eq!(entries.count(), 32_585);
+        for (n, expected) in [
+            (0, &[0x00][..]),
+            (0x25, &[0x25]),
+            (0x26, &[0x27]),
+            (244, &[0xFF]),
+            (245, &[0x26, 0x00]),
+            (246, &[0x26, 0x01]),
+            (489, &[0x26, 0xFF]),
+            (490, &[0x2E, 0x00]),
+            (2_939, &[0xF3, 0xFF]),
+            (2_940, &[0x26, 0x26, 0x00]),
+            (3_185, &[0x26, 0x2E, 0x00]),
+            (32_584, &[0xF3, 0xF3, 0xFF]),
+        ] {
+            assert_eq!(entry(&entries, n), expected, "entry {n}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_alone_is_never_an_entry() {
+        for args in [
+            &["--max-prefix-count", "2"][..],
+            &["--min-prefix-count", "1", "--max-prefix-count", "2"],
+            &[
+                "--min-prefix-count",
+                "2",
+                "--max-prefix-count",
+                "3",
+                "--prefix",
+                "[240, 102]",
+            ],
+        ] {
+            let cfg = Config::parse_from([&["vmsifter"], args].concat());
+            let entries = Entries::new(&cfg).unwrap();
+            let mut previous = (0, vec![]);
+            for n in 0..entries.count() {
+                let entry = entry(&entries, n);
+                let (opcode, chain) = entry.split_last().unwrap();
+                assert!(
+                    !cfg.prefix.0.contains(opcode) && chain.iter().all(|byte| cfg.prefix.0.contains(byte)),
+                    "{entry:x?}"
+                );
+                assert!(
+                    (cfg.min_prefix_count..=cfg.max_prefix_count).contains(&chain.len()),
+                    "{entry:x?}"
+                );
+                // shorter chains first, then in the order of the bytes: no entry comes twice
+                let order = (entry.len(), entry);
+                assert!(previous < order, "{previous:x?} before {order:x?}");
+                previous = order;
+            }
+        }
+        // no chain, or no opcode, to make an entry of
+        for args in [
+            &["--min-prefix-count", "1", "--max-prefix-count", "1", "--prefix", "[]"][..],
+            &["--min-prefix-count", "2", "--max-prefix-count", "1"],
+            &[
+                "--min-prefix-count",
+                "3",
+                "--max-prefix-count",
+                "3",
+                "--insn-buf-size",
+                "3",
+            ],
+        ] {
+            assert!(Entries::new(&Config::parse_from([&["vmsifter"], args].concat())).is_err());
+        }
+    }
+
+    fn from_entries(test: &str, cfg: &Config, next: &Arc<AtomicU64>) -> Run {
+        run(test, Tunnel::from_entries(cfg, next.clone()).unwrap())
+    }
+
+    /// Each entry is searched as the first one is: nothing is kept of the results of the previous one.
+    #[test]
+    fn one_search_per_entry() {
+        let mut run = from_entries("entry-search", &config(), &Arc::default());
+        // the bytes tried after an opcode when they all give the same result: 10 of them, then 4 bits skipped
+        let second: Vec<u8> = (0x00..=0x0A).chain((1..=10).map(|high| high << 4)).collect();
+        for opcode in 0..3 {
+            assert_eq!(run.tunnel.current(), Some(&[opcode][..]));
+            let mut next = run.send(&incomplete());
+            for &byte in &second {
+                assert_eq!(next, Some(vec![opcode, byte]));
+                next = run.send(&mtf(2));
+            }
+        }
+        fs::remove_dir_all(run.dir).unwrap();
+    }
+
+    /// Behind prefixes, the search does not go back before the opcode: not to try the next
+    /// prefix, not to find a shorter form.
+    #[test]
+    fn an_entry_is_over_when_its_opcode_would_change() {
+        let cfg = Config::parse_from(["vmsifter", "--min-prefix-count", "1", "--max-prefix-count", "1"]);
+        let mut run = from_entries("entry-end", &cfg, &Arc::default());
+        let mut sent = vec![];
+        let mut next = run.tunnel.current().map(<[u8]>::to_vec);
+        while let Some(insn) = next {
+            sent.push(hex(&insn));
+            // complete, and the CPU does not say how long it is
+            next = run.send(&mtf(0));
+        }
+        let prefixes = &cfg.prefix.0;
+        let expected: Vec<String> = prefixes
+            .iter()
+            .flat_map(|prefix| {
+                (0..=0xFF)
+                    .filter(|opcode| !prefixes.contains(opcode))
+                    .map(move |opcode| format!("{prefix:02x}{opcode:02x}"))
+            })
+            .collect();
+        assert_eq!(sent, expected);
+        assert_eq!(run.tunnel.completion(), Some(100.0));
+        assert_eq!(run.logged().0, expected);
+    }
+
+    #[test]
+    fn workers_take_their_entries_from_one_list() {
+        let (cfg, next) = (config(), Arc::default());
+        let mut first = from_entries("entry-list-0", &cfg, &next);
+        let mut second = from_entries("entry-list-1", &cfg, &next);
+        assert_eq!(first.tunnel.current(), Some(&[0x00][..]));
+        assert_eq!(second.tunnel.current(), Some(&[0x01][..]));
+        assert_eq!(second.send(&mtf(1)), Some(vec![0x02]));
+        assert_eq!(first.send(&mtf(1)), Some(vec![0x03]));
+        // how far in the list
+        assert_eq!(first.tunnel.completion(), Some(300.0 / 245.0));
+        fs::remove_dir_all(first.dir).unwrap();
+        fs::remove_dir_all(second.dir).unwrap();
+
+        // 2 entries, fe and ff, for 3 workers: nothing left for the last one
+        let prefixes = format!("{:?}", (0x00..=0xFDu8).collect::<Vec<_>>());
+        let (cfg, next) = (Config::parse_from(["vmsifter", "--prefix", &prefixes]), Arc::default());
+        let currents: Vec<_> = (0..3)
+            .map(|_| {
+                let tunnel = Tunnel::from_entries(&cfg, Arc::clone(&next)).unwrap();
+                (tunnel.current().map(<[u8]>::to_vec), tunnel.completion())
+            })
+            .collect();
+        assert_eq!(
+            currents,
+            [
+                (Some(vec![0xFE]), Some(0.0)),
+                (Some(vec![0xFF]), Some(50.0)),
+                (None, Some(100.0))
+            ]
+        );
     }
 
     #[test]
