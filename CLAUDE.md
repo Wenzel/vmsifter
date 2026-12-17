@@ -206,3 +206,17 @@ Settings are managed via `vmsifter/config/settings.toml` using Dynaconf. Key set
 - Results are logged to CSV format in workdir (valid + invalid separated)
 - Supports post-mortem debugging with PDB when enabled
 - Dynaconf settings are cached in Worker to avoid repeated config access overhead
+
+## Agent skills
+
+### Issue tracker
+
+GitHub issues on the fork `Wenzel/vmsifter`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
