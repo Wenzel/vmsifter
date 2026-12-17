@@ -11,6 +11,7 @@ use std::net::Shutdown;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,8 @@ use crate::result::{ExecResult, MSG_SIZE};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Given to an injector to destroy its fork VM once its socket is closed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often an injector that does not answer lets us see that the run is being stopped.
+const STOP_POLL: Duration = Duration::from_millis(200);
 
 fn failed(cmd: &Command, why: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("{cmd:?}: {why}"))
@@ -150,13 +153,14 @@ pub struct XenVm {
     cfg: Config,
     domid: u32,
     pcpus: Vec<u32>,
+    stop: &'static AtomicBool,
     // dropped by the executor after the last injector: the forks need their parent
     _parent: ParentVm,
 }
 
 impl XenVm {
     /// Create the parent VM and run it until it is ready to be forked.
-    pub fn new(cfg: &Config) -> io::Result<Self> {
+    pub fn new(cfg: &Config, stop: &'static AtomicBool) -> io::Result<Self> {
         // before anything is created: a host that is not set up for it is not fuzzed
         let topology = stdout_of(Command::new("xl").args(["info", "-n"]))?;
         let pools = stdout_of(Command::new("xl").args(["cpupool-list", "-c"]))?;
@@ -228,6 +232,7 @@ impl XenVm {
             cfg: cfg.clone(),
             domid,
             pcpus,
+            stop,
             _parent: parent,
         })
     }
@@ -260,7 +265,7 @@ impl Backend for XenVm {
             cmd.arg("--debug");
         }
         let socket = self.cfg.workdir.join(format!("injector_{pcpu}.sock"));
-        Ok(Box::new(SocketInjector::new(cmd, &socket)?))
+        Ok(Box::new(SocketInjector::new(cmd, &socket, self.stop)?))
     }
 }
 
@@ -268,11 +273,12 @@ impl Backend for XenVm {
 struct SocketInjector {
     conn: Socket,
     child: Child,
+    stop: &'static AtomicBool,
 }
 
 impl SocketInjector {
     /// Start `cmd --socket <socket>` and wait for it to connect.
-    fn new(mut cmd: Command, socket: &Path) -> io::Result<Self> {
+    fn new(mut cmd: Command, socket: &Path, stop: &'static AtomicBool) -> io::Result<Self> {
         let _ = fs::remove_file(socket);
         // SOCK_SEQPACKET: message boundaries are kept, one read is one whole message
         let listener = Socket::new(Domain::UNIX, Type::SEQPACKET, None)?;
@@ -287,7 +293,7 @@ impl SocketInjector {
         let child = cmd.spawn().map_err(|e| failed(&cmd, e))?;
         // from here the injector is stopped on error
         let mut injector = match listener.accept() {
-            Ok((conn, _)) => Self { conn, child },
+            Ok((conn, _)) => Self { conn, child, stop },
             Err(e) => {
                 let mut child = child;
                 let _ = child.kill();
@@ -295,6 +301,9 @@ impl SocketInjector {
                 return Err(failed(&cmd, format!("did not connect to {}: {e}", socket.display())));
             }
         };
+        // An injector whose VM hangs never answers: the wait is cut in slices, between which
+        // a stop is seen, so that the run still ends and the VMs are destroyed.
+        injector.conn.set_read_timeout(Some(STOP_POLL))?;
         // result of the injector's own setup: no instruction of ours ran yet
         injector.recv()?;
         Ok(injector)
@@ -302,7 +311,25 @@ impl SocketInjector {
 
     fn recv(&mut self) -> io::Result<ExecResult> {
         let mut msg = [0; MSG_SIZE];
-        match self.conn.read(&mut msg)? {
+        let read = loop {
+            match self.conn.read(&mut msg) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "stopped while the injector was not answering",
+                        ));
+                    }
+                }
+                read => break read?,
+            }
+        };
+        match read {
             MSG_SIZE => Ok(ExecResult::from_bytes(&msg)),
             0 => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

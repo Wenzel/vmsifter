@@ -128,6 +128,11 @@ pub fn run(
                     injector_gone = true;
                     break;
                 }
+                // the run is being stopped, and the injector was not answering
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    writeln!(log, "[{index}]Stopped while waiting for the injector")?;
+                    break;
+                }
                 Err(e) => return Err(e),
             };
             if cfg.debug {

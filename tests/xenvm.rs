@@ -105,12 +105,52 @@ fn parent_is_destroyed_when_its_setup_fails() {
 }
 
 #[test]
+fn sigint_ends_a_run_whose_injectors_do_not_answer() {
+    let host = fake_host("stall");
+    let mut child = vmsifter(&host).env("DUMMY_INJECTOR_STALL", "1").spawn().unwrap();
+    // each worker has sent its first instruction, and waits
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !host.join("workdir/worker_1.log").exists() {
+        assert!(Instant::now() < deadline, "workers did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(child.wait().unwrap().success());
+    assert_parent_lifecycle(&host);
+    let log = fs::read_to_string(host.join("workdir/worker_0.log")).unwrap();
+    assert!(log.contains("[1]Stopped while waiting for the injector"), "{log}");
+    fs::remove_dir_all(host).unwrap();
+}
+
+#[test]
+fn a_tunnel_no_worker_can_start_creates_no_vm() {
+    let host = fake_host("tunnel-starts");
+    // behind a prefix, the workers after the first one start from a single byte: too short
+    let output = common::vmsifter(&host)
+        .args(["-m", "TUNNEL", "--jobs", "2"])
+        .args(["--min-prefix-count", "1", "--max-prefix-count", "1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!host.join("calls").exists(), "{:?}", xl_calls(&host));
+    fs::remove_dir_all(host).unwrap();
+}
+
+#[test]
 fn parent_is_destroyed_on_sigint() {
     let host = fake_host("sigint");
     let mut child = vmsifter(&host).spawn().unwrap();
-    // the workers are running once their log exists
+    // the workers are running once they have written results
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !host.join("workdir/worker_1.log").exists() {
+    let rows = |worker: u32| {
+        fs::read_to_string(host.join(format!("workdir/results_{worker}.csv"))).map_or(0, |csv| csv.lines().count())
+    };
+    while rows(0) < 2 || rows(1) < 2 {
         assert!(Instant::now() < deadline, "workers did not start");
         thread::sleep(Duration::from_millis(10));
     }

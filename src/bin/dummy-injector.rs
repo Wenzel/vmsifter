@@ -5,6 +5,7 @@
 //! line, same socket protocol, a model instead of a VM.
 //!
 //! `--setup`: succeeds, or fails when DUMMY_INJECTOR_FAIL_SETUP is set.
+//! DUMMY_INJECTOR_STALL: connects, then never answers an instruction, like an injector whose VM hangs.
 //! `--socket <path>`: answers instructions until the socket is closed.
 //!
 //! The model is a disassembler, 64-bit when VMSIFTER_X86__EXEC_MODE is 64, 32-bit
@@ -165,6 +166,11 @@ fn serve(socket: &str) -> io::Result<()> {
         let n = conn.read(&mut insn)?;
         if n == 0 {
             break;
+        }
+        if env::var_os("DUMMY_INJECTOR_STALL").is_some() {
+            loop {
+                std::thread::park();
+            }
         }
         count += 1;
         let insn = &insn[..n];

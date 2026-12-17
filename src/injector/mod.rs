@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::io;
+use std::sync::atomic::AtomicBool;
 
 use crate::config::{Config, InjectorMode};
 use crate::result::ExecResult;
@@ -22,9 +23,10 @@ pub trait Backend {
     fn injector(&self, slot: u32) -> io::Result<Box<dyn Injector>>;
 }
 
-pub fn backend(cfg: &Config) -> io::Result<Box<dyn Backend>> {
+/// `stop` is set to end the run: an injector that waits gives up with `ErrorKind::Interrupted`.
+pub fn backend(cfg: &Config, stop: &'static AtomicBool) -> io::Result<Box<dyn Backend>> {
     Ok(match cfg.injector_mode {
-        InjectorMode::Xenvm => Box::new(xenvm::XenVm::new(cfg)?),
+        InjectorMode::Xenvm => Box::new(xenvm::XenVm::new(cfg, stop)?),
         InjectorMode::Disasm => Box::new(disasm::Disasm {
             bitness: cfg.exec_mode.bitness(),
         }),

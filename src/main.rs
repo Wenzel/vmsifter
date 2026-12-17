@@ -42,17 +42,21 @@ fn run(cfg: &Config) -> io::Result<()> {
 
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
 
-    // a wrong fuzzer setting is reported before a parent VM is created for nothing
-    fuzzer::new(cfg, seed, 0, 1)?;
     // a CSV file is replayed once: results depend on what ran before, splitting it would change them
     let jobs = if cfg.fuzzer_mode == FuzzerMode::Csv {
         1
     } else {
         cfg.jobs as usize
     };
+    // A wrong fuzzer setting is reported before a parent VM is created for nothing. For the
+    // tunnel, each worker: its start depends on its share of the search space.
+    let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel { jobs } else { 1 };
+    for worker in 0..checked {
+        fuzzer::new(cfg, seed, worker, checked)?;
+    }
 
     // Declared before the injectors, so dropped after them, on every path out of this function.
-    let backend = injector::backend(cfg)?;
+    let backend = injector::backend(cfg, &STOP)?;
     let slots = backend.slots(jobs)?;
     // one after the other: Xen forks the parent VM for each of them
     let injectors = slots
