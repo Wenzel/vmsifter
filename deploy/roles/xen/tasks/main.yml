@@ -71,3 +71,8 @@
     become: true
     register: xen_info
     failed_when: xen_info.rc != 0
+
+  - name: Ensure SMT is disabled
+    ansible.builtin.assert:
+      that: xen_info.stdout is regex('threads_per_core\s*:\s*1\b')
+      fail_msg: "Xen runs with SMT enabled: VMSifter needs smt=0 on the Xen command line"
