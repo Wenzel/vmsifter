@@ -167,8 +167,9 @@ pub struct Config {
     pub exec_mode: ExecMode,
 
     /// Prefix bytes: lock, repne, rep, cs, ss, ds, es, fs, gs, data, addr
-    // The Python version documents REX (0x40-0x4f) as 64-bit prefixes, but never has them in its
-    // list, whatever the execution mode: adding them here changes what the tunnel searches.
+    // REX (0x40-0x4f) is not in the list in 64-bit mode: the Python version this was compared with
+    // ignored its x86.prefix_64 setting. With dynaconf 3.3 it stopped doing so, and skips the REX
+    // instructions a tunnel explores here.
     #[arg(
         long,
         env = "VMSIFTER_X86__PREFIX",

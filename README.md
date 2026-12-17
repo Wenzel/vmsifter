@@ -188,6 +188,9 @@ per worker, plus `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` 
   version replays it once per job.
 - `x86.min_buffer` and `x86.max_end_first_byte` have no option: the Python version cannot
   be given a usable value for them either.
+- `x86.prefix_64` has no option, and REX bytes are not prefixes in 64-bit mode: a 64-bit tunnel
+  explores the instructions starting with one, as the Python version did before its update to
+  dynaconf 3.3. Add `0x40` to `0x4f` to `--prefix` to skip them.
 - The configuration is dumped to `config.txt`, not `config.yaml`.
 - The random fuzzer is seeded (`--seed`): the seed is logged and stored in `config.txt`.
 - Workers are threads, each with its own socket (`injector_{pcpu}.sock`).
@@ -201,7 +204,7 @@ Each fuzzer is also compared with its Python version: both are given the same in
 (`dummy-injector`) and must send the same instructions, write the same CSV rows and log
 the same progress. These tests are ignored by default (`tests/python_fuzzer.py` is their
 Python side). They need `VMSIFTER_PYTHON`, a Python interpreter in which the Python
-`vmsifter` package is installed (last present at git commit `c8aedce`):
+`vmsifter` package is installed (the one of git commit `98822b0`):
 
 ```shell
 VMSIFTER_PYTHON=/path/to/python cargo test --release -- --ignored --nocapture

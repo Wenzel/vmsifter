@@ -202,17 +202,10 @@ Default:
 ]
 ```
 
-The REX prefixes (`0x40`-`0x4f`) are not in the list, whatever the execution mode.
-
-These are the REX prefixes. They only count as prefixes when `exec_mode` is `64`.
+The REX prefixes (`0x40`-`0x4f`) are not in the list, whatever the execution mode: a 64-bit tunnel run explores the instructions that start with one. There is no `x86.prefix_64` setting.
 
 :::{note}
-With the default `max_prefix_count = 0`, the tunnel fuzzer skips every instruction that starts with a prefix, so 64-bit runs don't explore REX instructions.
-
-To explore them, set `VMSIFTER_X86.PREFIX_64=[]`: REX bytes are then treated like any other byte, and the other prefixes are still skipped.
-Raising `max_prefix_count` also allows them, along with all the prefixes listed in `prefix`.
-
-Before the update to `dynaconf` 3.3, this list was ignored by mistake and REX instructions were always explored.
+The last Python version (with `dynaconf` 3.3) did add `x86.prefix_64` to the list in 64-bit mode, and so skipped REX instructions with the default `max_prefix_count = 0`. Earlier ones ignored that setting by mistake, which is the behaviour kept here. To skip REX instructions, add `0x40` to `0x4f` to `--prefix`.
 :::
 
 #### `exec_mode`
