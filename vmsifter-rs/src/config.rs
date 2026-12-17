@@ -67,7 +67,7 @@ pub struct Config {
         long,
         env = "VMSIFTER_FUZZER_MODE",
         ignore_case = true,
-        default_value = "random"
+        default_value = "tunnel"
     )]
     pub fuzzer_mode: FuzzerMode,
 

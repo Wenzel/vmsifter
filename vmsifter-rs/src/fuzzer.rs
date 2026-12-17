@@ -9,6 +9,8 @@ use crate::config::{Config, FuzzerMode};
 use crate::output::CsvOutput;
 use crate::result::ExecResult;
 
+pub mod tunnel;
+
 /// An instruction generator driven by the result of the previous execution.
 /// One instance per worker.
 pub trait Fuzzer: Send {
@@ -34,8 +36,9 @@ pub trait Fuzzer: Send {
 }
 
 /// The fuzzer of `worker`, one of `nb_workers` sharing the search space.
-pub fn new(cfg: &Config, seed: u64, worker: usize, _nb_workers: usize) -> io::Result<Box<dyn Fuzzer>> {
+pub fn new(cfg: &Config, seed: u64, worker: usize, nb_workers: usize) -> io::Result<Box<dyn Fuzzer>> {
     Ok(match cfg.fuzzer_mode {
+        FuzzerMode::Tunnel => Box::new(tunnel::Tunnel::for_worker(cfg, worker, nb_workers)?),
         FuzzerMode::Random => Box::new(Random::new(seed, worker, cfg.insn_buf_size)),
         FuzzerMode::Csv => {
             let path = cfg
@@ -44,9 +47,7 @@ pub fn new(cfg: &Config, seed: u64, worker: usize, _nb_workers: usize) -> io::Re
                 .ok_or_else(|| io::Error::other("The CSV fuzzer requires a CSV file: -e <csv_file>"))?;
             Box::new(Csv::new(Path::new(path), cfg)?)
         }
-        FuzzerMode::Tunnel | FuzzerMode::Drizzler => {
-            return Err(io::Error::other("The TUNNEL and DRIZZLER fuzzers are not ported yet"))
-        }
+        FuzzerMode::Drizzler => return Err(io::Error::other("The DRIZZLER fuzzer is not ported yet")),
     })
 }
 

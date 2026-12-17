@@ -1,0 +1,551 @@
+// Copyright (C) 2022 Intel Corporation
+// SPDX-License-Identifier: MIT
+
+//! The tunnel algorithm: a systematic search of the instruction space.
+//!
+//! Port of vmsifter/fuzzer/tunnel.py, kept decision for decision: given the same
+//! results, it sends the same instructions and logs the same rows.
+
+use std::io;
+use std::ops::RangeInclusive;
+
+use super::Fuzzer;
+use crate::config::Config;
+use crate::hex;
+use crate::output::CsvOutput;
+use crate::result::{ExecResult, EPT_EXECUTE, EXIT_EPT};
+
+/// Results that look the same before the search skips ahead in the marker byte.
+const SIMILAR_RESULTS: u32 = 0xA;
+
+/// `[start, end]` first bytes shared between `nb_parts` workers: no worker gets
+/// more than one first byte more than another.
+pub fn partition(nb_parts: usize, start: u8, end: u8) -> io::Result<Vec<(u8, u8)>> {
+    let span = (end as usize + 1).saturating_sub(start as usize);
+    if nb_parts == 0 || nb_parts > span {
+        return Err(io::Error::other(format!(
+            "Cannot split {span} first-byte values into {nb_parts} ranges"
+        )));
+    }
+    let bound = |i: usize| start as usize + i * span / nb_parts;
+    Ok((0..nb_parts)
+        .map(|i| (bound(i) as u8, (bound(i + 1) - 1) as u8))
+        .collect())
+}
+
+pub struct Tunnel {
+    buf: Vec<u8>,
+    len: usize,
+    /// Index of the byte being incremented.
+    marker: usize,
+    /// Last first byte of the search, included.
+    end_first_byte: u8,
+    previous_length: usize,
+    /// The marker byte is searched as two 4-bit columns, the "tunnels": how many times each was skipped ahead.
+    split_left: u32,
+    split_right: u32,
+    /// A complete instruction ending with a zero may be longer than needed: it is
+    /// shortened until it gets incomplete, to log its shortest form.
+    backwards: bool,
+    kind: Option<(u64, u64)>,
+    /// Length and result of the last complete instruction of a backwards search.
+    last_complete: Option<(usize, ExecResult)>,
+    done: bool,
+    mode_prefix: Vec<u8>,
+    prefix_range: RangeInclusive<usize>,
+    /// Leading bytes the completion rate is computed on, and its number of decimals.
+    precision: usize,
+    /// First and last value of these leading bytes.
+    completion: (u64, u64),
+}
+
+impl Tunnel {
+    /// Search from the instruction `start` to the last one starting with `end_first_byte`.
+    pub fn new(start: &[u8], marker: usize, end_first_byte: u8, cfg: &Config) -> io::Result<Self> {
+        let size = cfg.insn_buf_size as usize;
+        if start.len() <= cfg.min_prefix_count || start.len() > size || marker >= size {
+            return Err(io::Error::other(format!(
+                "Tunnel: cannot start from {:?} with {} prefix(es) in a buffer of {size} bytes",
+                hex(start),
+                cfg.min_prefix_count
+            )));
+        }
+        if end_first_byte < start[0] {
+            return Err(io::Error::other(format!(
+                "Tunnel: first byte {:#x} is after the last one, {end_first_byte:#x}",
+                start[0]
+            )));
+        }
+        let mut buf = start.to_vec();
+        buf.resize(size, 0);
+        let precision = cfg.completion_rate_precision as usize;
+        Ok(Self {
+            completion: (leading(&buf, precision), leading(&[end_first_byte], precision)),
+            buf,
+            len: start.len(),
+            marker,
+            end_first_byte,
+            previous_length: start.len(),
+            split_left: 0,
+            split_right: 0,
+            backwards: false,
+            kind: None,
+            last_complete: None,
+            done: false,
+            mode_prefix: cfg.prefix.0.clone(),
+            prefix_range: cfg.min_prefix_count..=cfg.max_prefix_count,
+            precision,
+        })
+    }
+
+    /// The part of the whole search space that `worker` gets out of `nb_workers`.
+    pub fn for_worker(cfg: &Config, worker: usize, nb_workers: usize) -> io::Result<Self> {
+        let mut start = vec![0; cfg.insn_buf_size as usize];
+        if cfg.min_prefix_count != 0 {
+            let prefix = *cfg
+                .prefix
+                .0
+                .first()
+                .ok_or_else(|| io::Error::other("Tunnel: prefixes asked for, none in the list"))?;
+            start.iter_mut().take(cfg.min_prefix_count).for_each(|b| *b = prefix);
+        }
+        let (first, last) = partition(nb_workers, start[0], 0xFF)?[worker];
+        // As in Python, the first worker starts from the whole buffer and the others from one byte.
+        if worker == 0 {
+            Self::new(&start, 0, last, cfg)
+        } else {
+            Self::new(&[first], 0, last, cfg)
+        }
+    }
+
+    /// The instruction was incomplete: give it one more byte.
+    fn need_more_bytes(&mut self) {
+        self.len += 1;
+        if self.len > self.buf.len() {
+            // no room left: this path is a dead end
+            if self.increment_last_byte() {
+                self.len = self.marker + 1;
+            }
+        } else {
+            self.buf[self.len - 1] = 0;
+        }
+    }
+
+    fn update_marker(&mut self, new_length: usize, res: &ExecResult) {
+        let kind = Some(res.kind());
+        if (!res.is_invalid_opcode() && new_length != self.previous_length) || kind != self.kind {
+            // new kind of result: move the marker to the end of the instruction, count similar results again
+            self.marker = new_length - 1;
+            self.previous_length = self.len;
+            self.len = new_length;
+            self.kind = kind;
+            self.split_left = 0;
+            self.split_right = 0;
+        } else {
+            // skip ahead 4 bits after SIMILAR_RESULTS instructions that look the same
+            self.split_right += 1;
+            if self.split_right >= SIMILAR_RESULTS {
+                if self.split_left >= SIMILAR_RESULTS {
+                    self.buf[self.marker] = 0xFF;
+                } else {
+                    self.split_left += 1;
+                    self.buf[self.marker] |= 0x0F;
+                }
+            }
+        }
+    }
+
+    /// Move to the next instruction. False, and `done`, when the search space is exhausted.
+    fn increment_last_byte(&mut self) -> bool {
+        loop {
+            // end_first_byte is inclusive: stop only once that first byte itself is used up
+            if self.marker == 0 && self.buf[0] >= self.end_first_byte {
+                self.done = true;
+                return false;
+            }
+            if self.buf[self.marker] == 0xFF {
+                // roll over, and move to the previous byte
+                self.buf[self.marker] = 0;
+                self.split_left = 0;
+                self.split_right = 0;
+                self.marker -= 1;
+                self.len = self.marker + 1;
+                continue;
+            }
+            self.buf[self.marker] += 1;
+            let prefix_count = self.buf[..self.marker]
+                .iter()
+                .take_while(|b| self.mode_prefix.contains(b))
+                .count();
+            if self.prefix_range.contains(&prefix_count) {
+                return true;
+            }
+        }
+    }
+}
+
+/// Value of the first `precision` bytes, big endian, zeros after the last one.
+fn leading(bytes: &[u8], precision: usize) -> u64 {
+    (0..precision).fold(0, |value, i| value << 8 | *bytes.get(i).unwrap_or(&0) as u64)
+}
+
+impl Fuzzer for Tunnel {
+    fn current(&self) -> Option<&[u8]> {
+        (!self.done).then_some(&self.buf[..self.len])
+    }
+
+    fn feedback(&mut self, res: &ExecResult, out: &mut CsvOutput) -> io::Result<()> {
+        if res.is_interrupted() {
+            return Ok(());
+        }
+        if res.reason == EXIT_EPT && res.qualification & EPT_EXECUTE != 0 {
+            // incomplete instruction
+            if !self.backwards {
+                self.need_more_bytes();
+            } else if let Some((len, last)) = self.last_complete.take() {
+                // one byte too short: the last complete instruction was the shortest form
+                out.log(&self.buf[..len], &last)?;
+                // resume from it
+                self.len = len;
+                self.backwards = false;
+                self.update_marker(len, &last);
+                self.increment_last_byte();
+                // as in Python, the end of the range is not checked on this path
+                return Ok(());
+            }
+        } else {
+            // complete instruction
+            let len = self.len;
+            if len > 1 && self.buf[len - 1] == 0 && len as u32 != res.insn_length {
+                // the CPU did not use the whole of it: retry one byte shorter
+                self.backwards = true;
+                self.last_complete = Some((len, res.clone()));
+                self.len = len - 1;
+                return Ok(());
+            }
+            self.backwards = false;
+            out.log(&self.buf[..len], res)?;
+            self.update_marker(len, res);
+            self.increment_last_byte();
+        }
+        // no strict equality: the search skips a few bytes ahead sometimes (see update_marker)
+        if self.buf[0] > self.end_first_byte {
+            self.done = true;
+        }
+        Ok(())
+    }
+
+    fn range_str(&self) -> String {
+        format!("[0x{}-0x{:02x}]", hex(&self.buf[..self.len]), self.end_first_byte)
+    }
+
+    /// The instruction with its marker byte highlighted, and the completion rate: `00 [c0] 00  | 0.2930%`.
+    fn progress(&self) -> String {
+        let bytes: Vec<String> = self.buf[..self.len].iter().map(|b| format!("{b:02x}")).collect();
+        let text = bytes.join(" ");
+        // during a backwards search the marker can be after the end of the instruction
+        let stop = (self.marker * 3).min(text.len());
+        let end = (stop + 2).min(text.len());
+        let width = self.buf.len() * 3 - 1;
+        let filler = " ".repeat(width.saturating_sub(text.len()) + 2);
+        let (first, last) = self.completion;
+        let current = leading(&self.buf[..self.len], self.precision);
+        let rate = (current as f64 - first as f64) * 100.0 / (last as f64 - first as f64);
+        format!(
+            "{}[{}]{}{filler} | {rate:.*}%",
+            &text[..stop],
+            &text[stop..end],
+            &text[end..],
+            self.precision
+        )
+    }
+}
+
+/// One test per test of tests/unit/test_tunnel.py and tests/unit/test_partition.py, same names.
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::{env, fs, process};
+
+    use clap::Parser;
+
+    use super::*;
+    use crate::result::{EXIT_MTF, INTR_TYPE_HW_EXC, INTR_VALID, VECTOR_INVALID_OPCODE};
+
+    struct Run {
+        tunnel: Tunnel,
+        out: CsvOutput,
+        dir: PathBuf,
+    }
+
+    fn config() -> Config {
+        Config::parse_from(["vmsifter"])
+    }
+
+    fn run(test: &str, tunnel: Tunnel) -> Run {
+        let dir = env::temp_dir().join(format!("vmsifter-test-tunnel-{test}-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Run {
+            tunnel,
+            out: CsvOutput::create(&dir, 0).unwrap(),
+            dir,
+        }
+    }
+
+    impl Run {
+        /// Give the result of the current instruction, get the next one.
+        fn send(&mut self, res: &ExecResult) -> Option<Vec<u8>> {
+            self.tunnel.feedback(res, &mut self.out).unwrap();
+            self.tunnel.current().map(<[u8]>::to_vec)
+        }
+
+        /// The instructions logged, valid and invalid.
+        fn logged(mut self) -> (Vec<String>, Vec<String>) {
+            self.out.flush().unwrap();
+            let insns = |name: &str| {
+                let csv = fs::read_to_string(self.dir.join(name)).unwrap();
+                csv.lines()
+                    .skip(1)
+                    .map(|row| row.split(',').next().unwrap().to_string())
+                    .collect()
+            };
+            let logged = (insns("results_0.csv"), insns("invalid_instructions_0.csv"));
+            fs::remove_dir_all(&self.dir).unwrap();
+            logged
+        }
+    }
+
+    fn mtf(insn_length: u32) -> ExecResult {
+        ExecResult {
+            reason: EXIT_MTF,
+            insn_length,
+            ..Default::default()
+        }
+    }
+
+    fn incomplete() -> ExecResult {
+        ExecResult {
+            reason: EXIT_EPT,
+            qualification: EPT_EXECUTE,
+            ..Default::default()
+        }
+    }
+
+    fn invalid_opcode() -> ExecResult {
+        ExecResult {
+            intr_info: INTR_VALID | INTR_TYPE_HW_EXC << 8 | VECTOR_INVALID_OPCODE,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tunnel_retry() {
+        let mut run = run("retry", Tunnel::new(&[0], 0, 0xFF, &config()).unwrap());
+        let failed = run.tunnel.current().unwrap().to_vec();
+        let interrupted = ExecResult {
+            reason: 1,
+            ..Default::default()
+        };
+        assert_eq!(run.send(&interrupted), Some(failed));
+        assert_eq!(run.logged(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn default_tunnel_first_insn_is_one_byte_0x0() {
+        let tunnel = Tunnel::new(&[0], 0, 0xFF, &config()).unwrap();
+        assert_eq!(tunnel.current(), Some(&[0u8][..]));
+        assert_eq!(tunnel.range_str(), "[0x00-0xff]");
+    }
+
+    #[test]
+    fn first_insn_is_same_as_init_value() {
+        let init = [0x04, 0x05, 0xFF, 0x0A, 0x22];
+        assert_eq!(
+            Tunnel::new(&init, 0, 0xFF, &config()).unwrap().current(),
+            Some(&init[..])
+        );
+    }
+
+    #[test]
+    fn pagefault_next_insn() {
+        let mut run = run("pagefault", Tunnel::new(&[0], 0, 0xFF, &config()).unwrap());
+        assert_eq!(run.send(&incomplete()), Some(vec![0, 0]));
+        assert_eq!(run.logged(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn same_length_increment_last_byte() {
+        let mut run = run("increment", Tunnel::new(&[0], 0, 0xFF, &config()).unwrap());
+        assert_eq!(run.send(&mtf(0)), Some(vec![1]));
+        assert_eq!(run.logged().0, ["00"]);
+    }
+
+    #[test]
+    fn rollover_previous_byte() {
+        let mut run = run("rollover", Tunnel::new(&[0x04, 0xFF], 1, 0xFF, &config()).unwrap());
+        assert_eq!(run.send(&mtf(0)), Some(vec![0x05]));
+        assert_eq!(run.tunnel.marker, 0);
+    }
+
+    #[test]
+    fn rollover_multiple_bytes() {
+        let mut run = run(
+            "rollover-multiple",
+            Tunnel::new(&[0x04, 0x05, 0xFF, 0xFF, 0xFF], 4, 0xFF, &config()).unwrap(),
+        );
+        assert_eq!(run.send(&mtf(0)), Some(vec![0x04, 0x06]));
+        assert_eq!(run.tunnel.marker, 1);
+    }
+
+    #[test]
+    fn need_more_bytes_max_insn_size() {
+        let mut init = [0; 15];
+        init[0] = 0x06;
+        let mut run = run("max-size", Tunnel::new(&init, 0, 0xFF, &config()).unwrap());
+        assert_eq!(run.send(&incomplete()), Some(vec![0x07]));
+    }
+
+    #[test]
+    fn fuzzing_complete() {
+        for nb_parts in [1, 3, 8, 64] {
+            for (_, end) in partition(nb_parts, 0, 0xFF).unwrap() {
+                let mut run = run(
+                    &format!("complete-{nb_parts}-{end}"),
+                    Tunnel::new(&[end], 0, end, &config()).unwrap(),
+                );
+                // APIC access
+                assert_eq!(
+                    run.send(&ExecResult {
+                        reason: 44,
+                        insn_length: 1,
+                        ..Default::default()
+                    }),
+                    None
+                );
+                // the last instruction is logged before the search ends
+                assert_eq!(run.logged().0, [format!("{end:02x}")]);
+            }
+        }
+    }
+
+    #[test]
+    fn min_prefix() {
+        for mode in ["32", "64"] {
+            let cfg = Config::parse_from([
+                "vmsifter",
+                "--exec-mode",
+                mode,
+                "--min-prefix-count",
+                "1",
+                "--max-prefix-count",
+                "5",
+            ]);
+            let prefixes = cfg.prefix.0.clone();
+            let mut run = run(&format!("prefix-{mode}"), Tunnel::for_worker(&cfg, 0, 1).unwrap());
+            // 15 bytes starting with the first prefix
+            let mut next = run.tunnel.current().map(<[u8]>::to_vec);
+            assert_eq!(
+                next.as_ref().map(|insn| (insn.len(), insn[0], insn[1])),
+                Some((15, 0x26, 0))
+            );
+            while let Some(insn) = next {
+                let count = insn.iter().take_while(|b| prefixes.contains(b)).count();
+                // prefixes alone are incomplete, one more byte makes an instruction
+                next = run.send(&if count == insn.len() {
+                    incomplete()
+                } else {
+                    mtf(count as u32 + 1)
+                });
+            }
+            let (valid, _) = run.logged();
+            assert!(
+                valid.len() > 10 && valid.iter().all(|insn| insn.starts_with("26")),
+                "{valid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backward_search() {
+        let mut run = run(
+            "backward",
+            Tunnel::new(&[0x00, 0xC0, 0x00, 0x00, 0x00, 0x00], 1, 0xFF, &config()).unwrap(),
+        );
+        // the CPU used 2 bytes: one byte less each time, down to these 2
+        assert_eq!(run.send(&mtf(2)), Some(vec![0x00, 0xC0, 0x00, 0x00, 0x00]));
+        assert_eq!(run.send(&mtf(2)), Some(vec![0x00, 0xC0, 0x00, 0x00]));
+        assert_eq!(run.send(&mtf(2)), Some(vec![0x00, 0xC0, 0x00]));
+        assert_eq!(run.send(&mtf(2)), Some(vec![0x00, 0xC0]));
+        // the shortest form is logged, and the search goes on from it
+        assert_eq!(run.send(&mtf(2)), Some(vec![0x00, 0xC1]));
+        assert_eq!(run.logged().0, ["00c0"]);
+    }
+
+    /// Not in test_tunnel.py: a backwards search ended by an incomplete instruction.
+    #[test]
+    fn backward_search_stops_on_incomplete() {
+        let mut run = run(
+            "backward-incomplete",
+            Tunnel::new(&[0x0F, 0x00, 0x00], 2, 0xFF, &config()).unwrap(),
+        );
+        assert_eq!(run.send(&invalid_opcode()), Some(vec![0x0F, 0x00]));
+        // too short: the 3 bytes were needed, they are logged with their own result
+        assert_eq!(run.send(&incomplete()), Some(vec![0x0F, 0x00, 0x01]));
+        assert_eq!(run.logged(), (vec![], vec!["0f0000".to_string()]));
+    }
+
+    /// Not in test_tunnel.py: after 10 results that look the same, the low then the high 4 bits are skipped.
+    #[test]
+    fn similar_results_are_skipped() {
+        let mut run = run("skip", Tunnel::new(&[0x10, 0x00], 1, 0xFF, &config()).unwrap());
+        let mut sent = vec![];
+        while let Some(insn) = run.send(&mtf(2)).filter(|insn| insn[0] == 0x10) {
+            sent.push(insn[1]);
+        }
+        let expected: Vec<u8> = (0x01..=0x0A).chain((1..=10).map(|high| high << 4)).collect();
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn progress_shows_the_marker_and_the_completion_rate() {
+        let mut tunnel = Tunnel::new(&[0x00, 0xC0, 0x00], 1, 0xFF, &config()).unwrap();
+        // (0x40c00000 - 0x00c00000) / (0xff000000 - 0x00c00000)
+        tunnel.buf[0] = 0x40;
+        assert_eq!(tunnel.progress(), format!("40 [c0] 00{} | 25.1721%", " ".repeat(38)));
+    }
+
+    #[test]
+    fn partition_one_part() {
+        assert_eq!(partition(1, 0, 0xFF).unwrap(), [(0x00, 0xFF)]);
+        assert_eq!(partition(2, 0, 0xFF).unwrap(), [(0x00, 0x7F), (0x80, 0xFF)]);
+        assert_eq!(
+            partition(3, 0, 0xFF).unwrap(),
+            [(0x00, 0x54), (0x55, 0xA9), (0xAA, 0xFF)]
+        );
+    }
+
+    #[test]
+    fn partition_is_balanced() {
+        for nb_parts in [7, 48, 96, 128, 255, 256] {
+            let ranges = partition(nb_parts, 0, 0xFF).unwrap();
+            let sizes: Vec<usize> = ranges
+                .iter()
+                .map(|&(first, last)| last as usize - first as usize + 1)
+                .collect();
+            assert_eq!(ranges.len(), nb_parts);
+            // the whole space is covered, without overlap
+            assert_eq!(sizes.iter().sum::<usize>(), 256);
+            assert!(ranges.windows(2).all(|w| w[0].1 + 1 == w[1].0));
+            // no worker gets more than one extra first byte
+            assert!(sizes.iter().max().unwrap() - sizes.iter().min().unwrap() <= 1);
+        }
+    }
+
+    #[test]
+    fn partition_rejects_impossible_split() {
+        for nb_parts in [0, 257] {
+            let err = partition(nb_parts, 0, 0xFF).unwrap_err().to_string();
+            assert!(err.contains(&nb_parts.to_string()), "{err}");
+        }
+    }
+}
