@@ -123,7 +123,8 @@ docker run --rm -i \
     $TTY_ARG \
     --privileged \
     $ENV_FILE_PARAM \
-    -v "${WORKDIR_PATH}:/workdir" \
+    -v "${WORKDIR_PATH}:${WORKDIR_PATH}" \
+    -e "VMSIFTER_WORKDIR=${WORKDIR_PATH}" \
     $ADDITIONAL_VOLUMES \
     --user $USER \
     --group-add sudo \
