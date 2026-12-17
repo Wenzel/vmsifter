@@ -9,15 +9,15 @@ usage() {
     echo "Usage $0 [options] -- [vmsifter args]"
     echo "Options:"
     echo "  -h, --help          Show this message"
-    echo "  -i <ARG>            Use <ARG> Docker image (Default: vmsifter-dev)"
+    echo "  -i <ARG>            Use <ARG> Docker image (Default: vmsifter)"
     echo "  -w <ARG>            Set workdir path (Default: $PWD/workdir)"
-    echo "  -b <ARG>            Use <ARG> as Dockerfile baseimage (Default: See Dockerfile.dev)"
+    echo "  -b <ARG>            Use <ARG> as Dockerfile baseimage (Default: See Dockerfile)"
     echo "  -u <ARG>            Toggle image building (Default: true)"
     echo "  -t <ARG>            Toogle pseudo-tty allocation (Default: true)"
     echo "  -n <ARG>            Name the container as <ARG>"
 }
 
-IMAGE="vmsifter-dev"
+IMAGE="vmsifter"
 USER="$(id -u):$(id -g)"
 BASEIMAGE=""
 WORKDIR_PATH="$PWD/workdir"

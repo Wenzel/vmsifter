@@ -16,4 +16,4 @@ docker run --rm -ti \
     -v $PWD/workdir:/workdir \
     --user $(id -u):$(id -g) \
     --group-add sudo \
-    vmsifter-dev --fuzzer-mode DRIZZLER "$@"
+    vmsifter --fuzzer-mode DRIZZLER "$@"

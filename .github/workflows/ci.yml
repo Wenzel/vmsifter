@@ -5,23 +5,13 @@ on:
       - main
   pull_request:
 
-env:
-  POETRY_VERSION: "2.5.3"
-
 jobs:
   build:
     runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        baseimage: ['python:3.13.2-slim-bookworm', 'pypy:3.12-8.1.1-slim-bookworm']
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: 3.11
 
       - uses: docker/setup-buildx-action@v3
 
@@ -29,9 +19,8 @@ jobs:
         with:
           context: .
           tags: intel/vmsifter:latest
-          target: vmsifter-dev
+          target: vmsifter
           build-args: |
-            BASEIMAGE=${{ matrix.baseimage }}
             BUILD_ID=-ci-${{ github.run_id }}
           load: false
           # disable push for now.
@@ -44,17 +33,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [format_check, lint, typing, unit_test]
+        task:
+          - cargo fmt --check
+          - cargo clippy --locked --all-targets -- -D warnings
+          - cargo test --locked
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: 3.11
 
-      - name: Install Poetry
-        run: pip install poetry==${{ env.POETRY_VERSION }}
+      # keystone, the assembler of the Drizzler fuzzer, is built from source
+      - name: Install keystone build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ python3-dev
 
       - name: ${{ matrix.task }}
-        run: |
-          poetry install
-          poetry run poe ${{ matrix.task }}
+        run: ${{ matrix.task }}

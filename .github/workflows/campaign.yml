@@ -42,8 +42,8 @@ jobs:
         run: docker rm -f ${{ env.DOCKER_NAME }} || true
         if: always()
 
-      - name: remove vmsifter socket
-        run: rm -f ${{ env.WORKDIR }}/vmsifter_sock
+      - name: remove vmsifter sockets
+        run: rm -f ${{ env.WORKDIR }}/injector_*.sock
         if: always()
 
       - name: Upload results
