@@ -4,7 +4,7 @@
 //! Live view of a run: where each worker is, the statistics of all of them, what the
 //! run writes. A view only: the logs and the results are written as without it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
@@ -18,25 +18,21 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Row, Sparkline, Table};
+use ratatui::widgets::{Block, Cell, Row, Table};
 use ratatui::Frame;
-use vmsifter::config::Config;
+use vmsifter::config::{Config, FuzzerMode};
 use vmsifter::worker::{End, Snapshot, Status};
 
 /// 10 frames per second.
 const FRAME: Duration = Duration::from_millis(100);
 /// A worker silent for that long is waiting on its injector.
 const STALE: Duration = Duration::from_secs(1);
-/// Seconds of speed kept for the graph.
-const HISTORY: usize = 600;
 /// A worker under that share of the median speed stands out.
 const SLOW: f64 = 0.7;
 
 /// What does not change at every frame: sampled once per second.
 #[derive(Default)]
 struct Slow {
-    /// Speed of the run, one value per second.
-    speeds: VecDeque<u64>,
     /// Size of the CSV files of the workdir, and how fast it grows, in bytes per second.
     results: u64,
     growth: f64,
@@ -66,8 +62,13 @@ pub fn run(
             }
         }
     });
+    // the seed only for the fuzzers that draw from it
+    let seed = match cfg.fuzzer_mode {
+        FuzzerMode::Random | FuzzerMode::Drizzler => format!(" · seed {seed}"),
+        FuzzerMode::Tunnel | FuzzerMode::Csv => String::new(),
+    };
     let header = format!(
-        " {} · {}-bit · {} · {} · seed {seed} · {}",
+        " {} · {}-bit · {} · {}{seed} · {}",
         name(cfg.fuzzer_mode).to_uppercase(),
         name(cfg.exec_mode),
         name(cfg.injector_mode).to_uppercase(),
@@ -77,20 +78,15 @@ pub fn run(
 
     let begin = Instant::now();
     let mut slow = Slow::default();
-    let mut sampled = begin;
+    let mut sampled = None;
     let first_results = csv_size(&cfg.workdir);
     let mut frames = || -> io::Result<()> {
         loop {
             let over = finished();
             // a copy of each worker's state: no lock is held while drawing
             let workers: Vec<Snapshot> = statuses.iter().map(|s| s.lock().unwrap().clone()).collect();
-            if sampled.elapsed() >= Duration::from_secs(1) || slow.speeds.is_empty() {
-                sampled = Instant::now();
-                if slow.speeds.len() == HISTORY {
-                    slow.speeds.pop_front();
-                }
-                slow.speeds
-                    .push_back(running(&workers).map(|worker| worker.speed).sum());
+            if sampled.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
+                sampled = Some(Instant::now());
                 slow.results = csv_size(&cfg.workdir);
                 slow.growth = slow.results.saturating_sub(first_results) as f64 / begin.elapsed().as_secs_f64();
                 slow.disk_free = disk_free(&cfg.workdir);
@@ -227,12 +223,11 @@ fn draw(
     let mut exits: Vec<(&str, u64)> = general.into_iter().collect();
     exits.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
 
-    // one line per worker or exit type, in their borders; the graph takes what is left
-    let [top, table, middle, graph] = Layout::vertical([
+    // one line per worker or exit type, in their borders
+    let [top, table, middle] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(workers.len() as u16 + 3),
         Constraint::Length(exits.len().max(6) as u16 + 2),
-        Constraint::Fill(1),
     ])
     .areas(frame.area());
     let [run, exit_types] = Layout::horizontal([Constraint::Length(46), Constraint::Fill(1)]).areas(middle);
@@ -384,31 +379,16 @@ fn draw(
         ])
     });
     let widths = [
-        Constraint::Max(62),
+        Constraint::Length(62),
         Constraint::Length(15),
         Constraint::Length(6),
-        Constraint::Length(BAR as u16),
+        // what is cut on a narrow terminal is the bar, not the name
+        Constraint::Fill(1),
     ];
     frame.render_widget(
         Table::new(rows, widths)
             .column_spacing(2)
             .block(Block::bordered().title(" Exit types ")),
         exit_types,
-    );
-
-    // Speed
-    let width = graph.width.saturating_sub(2) as usize;
-    let shown: Vec<u64> = slow.speeds.iter().rev().take(width).rev().copied().collect();
-    let title = format!(
-        " exec/s, last {} · max {} ",
-        duration(shown.len() as f64),
-        thousands(shown.iter().copied().max().unwrap_or(0))
-    );
-    frame.render_widget(
-        Sparkline::default()
-            .data(&shown)
-            .fg(Color::Cyan)
-            .block(Block::bordered().title(title)),
-        graph,
     );
 }
