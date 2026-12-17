@@ -55,7 +55,7 @@ pub struct Tunnel {
     prefix_range: RangeInclusive<usize>,
     /// Leading bytes the completion rate is computed on, and its number of decimals.
     precision: usize,
-    /// First and last value of these leading bytes.
+    /// Their values at 0% and at 100%.
     completion: (u64, u64),
 }
 
@@ -79,8 +79,14 @@ impl Tunnel {
         let mut buf = start.to_vec();
         buf.resize(size, 0);
         let precision = cfg.completion_rate_precision as usize;
+        // As in Python, 100% is where the last first byte begins. With a single first byte to
+        // search, that is where the search starts, if not before: 100% is then where it ends.
+        let mut last = leading(&[end_first_byte], precision);
+        if start[0] == end_first_byte {
+            last += leading(&[1], precision);
+        }
         Ok(Self {
-            completion: (leading(&buf, precision), leading(&[end_first_byte], precision)),
+            completion: (leading(&buf, precision), last),
             buf,
             len: start.len(),
             marker,
@@ -245,6 +251,9 @@ impl Fuzzer for Tunnel {
     }
 
     fn completion(&self) -> Option<f64> {
+        if self.done {
+            return Some(100.0);
+        }
         let (first, last) = self.completion;
         let current = leading(&self.buf[..self.len], self.precision);
         Some((current as f64 - first as f64) * 100.0 / (last as f64 - first as f64))
@@ -534,6 +543,27 @@ mod tests {
         // (0x40c00000 - 0x00c00000) / (0xff000000 - 0x00c00000)
         tunnel.buf[0] = 0x40;
         assert_eq!(tunnel.progress(), format!("40 [c0] 00{} | 25.1721%", " ".repeat(38)));
+    }
+
+    /// More than 128 workers: some get a single first byte to search.
+    #[test]
+    fn completion_rate_of_a_single_first_byte() {
+        let cfg = config();
+        let mut run = run("single-first-byte", Tunnel::for_worker(&cfg, 255, 256).unwrap());
+        assert_eq!(run.tunnel.completion(), Some(0.0));
+        run.tunnel.buf[1] = 0x80;
+        run.tunnel.len = 2;
+        assert_eq!(run.tunnel.completion(), Some(50.0));
+        run.tunnel.len = 1;
+        assert_eq!(run.send(&mtf(1)), None);
+        assert_eq!(run.tunnel.completion(), Some(100.0));
+        fs::remove_dir_all(run.dir).unwrap();
+
+        // started further in its only first byte
+        let mut tunnel = Tunnel::new(&[0x10, 0x80], 1, 0x10, &cfg).unwrap();
+        assert_eq!(tunnel.completion(), Some(0.0));
+        tunnel.buf[1] = 0xC0;
+        assert_eq!(tunnel.completion(), Some(50.0));
     }
 
     #[test]
