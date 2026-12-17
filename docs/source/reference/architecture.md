@@ -15,7 +15,7 @@ VMSifter uses a two-tier architecture: a **Rust crate** (`src/`) for orchestrati
 3. Creates the injector backend (`injector::backend()`); with Xen, this reads the CPU topology. The parent VM is created with the first injector, once the fuzzers have been checked
 4. Asks the backend for the slots workers can run on (`Backend::slots()`): with Xen, the available physical CPUs (PCPUs), one per core of the configured type (`core_type`), excluding the cores Dom0 runs on
 5. Creates one injector per slot (`Backend::injector()`), one after the other
-6. Spawns one worker thread per injector, each creating its own fuzzer (`fuzzer::new(cfg, seed, id, nb_workers)`), which takes its share of the search space
+6. Spawns one worker thread per injector, each creating its own fuzzer (`fuzzer::new(cfg, seed, id, nb_workers, next_entry)`), which takes its share of the search space. `next_entry` is a counter the tunnel fuzzers of a run share
 7. On completion: prints the statistics of each worker. The injectors are dropped with their worker thread, the backend after them: forks, then the parent VM, are destroyed on every path out, CTRL-C and errors included
 
 The `CSV` fuzzer always runs with one worker: a file is replayed once, in order.
@@ -31,7 +31,7 @@ Runs the per-CPU instruction execution loop in a thread. Core loop (`worker::run
 3. Feed the result to the fuzzer (`Fuzzer::feedback()`), which logs it to CSV if it is "final" (not a retry) and moves to the next instruction
 4. Repeat until the fuzzer is done, the injector closes the communication, `max_insn` executions are reached or the stop flag is set
 
-Each worker logs to `{workdir}/worker_{id}.log` (search range, current instruction and speed every `refresh_frequency` executions, final statistics) and returns `worker::Stats` on completion containing execution count, `exit-type` distribution, and execution speed.
+Each worker logs to `{workdir}/worker_{id}.log` (search range, current instruction and speed every `refresh_frequency` executions, one line per finished tunnel entry with the entry, its executions and its seconds, final statistics) and returns `worker::Stats` on completion containing execution count, `exit-type` distribution, and execution speed.
 
 ### Injectors
 
@@ -92,8 +92,30 @@ The primary fuzzing algorithm. Systematically explores the x86 instruction space
 - **Complete instruction** = if it ends with a zero byte and the CPU reports another length, check for shortest encoding via backwards search (shorten until EPT fault)
 - **Interrupted** = retry same instruction
 - Nibble-skipping optimization: after 10 similar results (same exit reason and detail, same length), skip chunks of the search space
-- With `min_prefix_count` / `max_prefix_count`, only instructions starting with that many prefix bytes are searched
-- **Partitioned** by first-byte range for parallelism across workers (`tunnel::partition()`)
+
+The search is shared between the workers as a list of **entries** (`tunnel::Entries`):
+
+- **Entry**: a chain of `min_prefix_count` to `max_prefix_count` prefixes, followed by one byte that is not a prefix, the opcode: `01`, `26 01`, `26 26 01`. A prefix alone is never an entry
+- **Order**: shorter chains first, then chains in the order of their bytes, then opcodes in ascending order. The prefixes are those of `x86.prefix`, sorted
+
+  ```
+  max 0:    00 01 ... 25 27 ... ff                              245 entries (32-bit)
+  max 1:    00 01 ... ff | 26 00 26 01 ... 26 ff | 2e 00 ...    2,940 entries
+  max 2:    ... | 26 26 00 ...                                  32,585 entries
+  ```
+
+- **No stored list**: entry `n` is computed from `n`, the opcodes and the prefixes. The workers share a counter (an `AtomicU64` created by `main`) and nothing else
+- **Worker**: its fuzzer takes the next number, searches that entry to its end, takes the next one, and is done when the list is. The worker keeps its injector and its CSV files for the whole run. More workers than entries is fine: those with nothing to take are done at once
+- **One search per entry**: the search starts on the entry with no previous result (no similar results counted, nothing skipped), marker on the opcode, and the entry is over when the search would change the opcode. Skipping after 10 similar results applies to the bytes after the opcode
+- The completion rate of a worker is the share of the list taken before its current entry. The live view shows one progress bar for the run, entries done out of the total, and the current entry of each worker
+
+The results do not depend on the number of workers nor on timing: the same instructions run and the same rows are logged, in another order and in other files. To compare two runs, merge the files of each one and sort them before `csvdiff` (commands in the README). A prefix alone, and an instruction with more prefixes than `max_prefix_count`, are not run.
+
+Entries take from 1 to more than a million executions (`0f`), so the longest entry bounds the duration of a run whatever the number of workers.
+
+**Left out:** in 64-bit mode, the REX bytes `40` to `4f` are not in the prefix list. Each is an entry that practically never ends, as the 64-bit search did before. This waits for the discovery of the prefixes ([#11](https://github.com/Wenzel/vmsifter/issues/11)).
+
+With `tunnel_fixed_split`, the former search runs instead, the one of the Python version: the first bytes are split once between the workers in ranges of equal width (`tunnel::partition()`), each range is one search whose results are compared from one opcode to the next, and with `min_prefix_count` the search starts behind that many prefixes. The ranges are not equal in work, and the rows logged depend on the number of workers. The comparison tests with the Python version use it.
 
 #### Random (`fuzzer.rs`)
 
@@ -370,7 +392,7 @@ flowchart TD
     P --> |"for each PCPU"| INJ["Backend::injector(): create the parent VM (first call), listen on injector_{pcpu}.sock"]
     INJ --> C["Spawn C injector: connect, fork parent (COW), pin to PCPU"]
     INJ --> W["Worker (thread): current / exec / feedback loop"]
-    W --> F["fuzzer::new(): share of the search space"]
+    W --> F["fuzzer::new(): share of the search space (tunnel: entries of the shared list)"]
     W --> X["Fuzzer ↔ socket ↔ C injector ↔ VM fork"]
     W --> CSV["CsvOutput logs results"]
     E --> CL["Print worker::Stats, cleanup (destroy forks, then parent VM)"]
