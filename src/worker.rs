@@ -140,6 +140,9 @@ pub fn run(
             }
             *stats.general.entry(res.type_str()).or_default() += 1;
             fuzzer.feedback(&res, &mut csv)?;
+            if let Some(line) = fuzzer.finished() {
+                writeln!(log, "{line}")?;
+            }
         }
         Ok(())
     };

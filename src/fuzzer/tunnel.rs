@@ -14,6 +14,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::Fuzzer;
 use crate::config::Config;
@@ -138,6 +139,11 @@ pub struct Tunnel {
     entries: Option<(Entries, Arc<AtomicU64>)>,
     /// Number of the entry being searched.
     entry: u64,
+    /// Executions of the current search, retries included, and when it started.
+    executions: u64,
+    started: Instant,
+    /// The log line of the entry `feedback` has just finished.
+    finished: Option<String>,
 }
 
 impl Tunnel {
@@ -185,6 +191,9 @@ impl Tunnel {
             precision,
             entries: None,
             entry: 0,
+            executions: 0,
+            started: Instant::now(),
+            finished: None,
         })
     }
 
@@ -201,6 +210,16 @@ impl Tunnel {
     /// The search is over: start on the next entry, with no previous result. Done without a
     /// list, or at the end of it.
     fn next_search(&mut self) {
+        // an entry was searched: its prefixes are still in the buffer, end_first_byte is its opcode
+        if self.entries.is_some() && self.executions != 0 {
+            self.finished = Some(format!(
+                "Entry {}{:02x}: {} executions, {:.3} s",
+                hex(&self.buf[..self.first]),
+                self.end_first_byte,
+                self.executions,
+                self.started.elapsed().as_secs_f64()
+            ));
+        }
         let taken = self.entries.as_ref().and_then(|(entries, next)| {
             let n = next.fetch_add(1, Ordering::Relaxed);
             (n < entries.count()).then(|| (n, entries.write(n, &mut self.buf)))
@@ -219,6 +238,8 @@ impl Tunnel {
         self.split_left = 0;
         self.split_right = 0;
         self.kind = None;
+        self.executions = 0;
+        self.started = Instant::now();
     }
 
     /// The fixed split, the search of the Python version: the part of the whole search space
@@ -320,6 +341,7 @@ impl Fuzzer for Tunnel {
     }
 
     fn feedback(&mut self, res: &ExecResult, out: &mut CsvOutput) -> io::Result<()> {
+        self.executions += 1;
         if res.is_interrupted() {
             return Ok(());
         }
@@ -358,6 +380,10 @@ impl Fuzzer for Tunnel {
             self.next_search();
         }
         Ok(())
+    }
+
+    fn finished(&mut self) -> Option<String> {
+        self.finished.take()
     }
 
     fn range_str(&self) -> String {
