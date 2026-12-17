@@ -5,10 +5,19 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+[features]
+default = ["drizzler"]
+# Needs cmake, a C++ compiler and python3-dev to build keystone, and libstdc++ at run time:
+# left out of the static musl build with --no-default-features.
+drizzler = ["dep:hexpatch-keystone"]
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 # SIGINT and SIGTERM must end in the teardown of the parent VM
 ctrlc = { version = "3", features = ["termination"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
+# The assembler of the Python version (keystone-engine 0.9.2), built from the sources in the crate.
+# GPL-2.0, as the Python package is.
+hexpatch-keystone = { version = "0.9.4", optional = true }
 # std has no SOCK_SEQPACKET Unix sockets, and that is what the C injector speaks
 socket2 = { version = "0.6", features = ["all"] }

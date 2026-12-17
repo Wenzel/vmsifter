@@ -9,6 +9,8 @@ use crate::config::{Config, FuzzerMode};
 use crate::output::CsvOutput;
 use crate::result::ExecResult;
 
+#[cfg(feature = "drizzler")]
+pub mod drizzler;
 pub mod tunnel;
 
 /// An instruction generator driven by the result of the previous execution.
@@ -47,7 +49,14 @@ pub fn new(cfg: &Config, seed: u64, worker: usize, nb_workers: usize) -> io::Res
                 .ok_or_else(|| io::Error::other("The CSV fuzzer requires a CSV file: -e <csv_file>"))?;
             Box::new(Csv::new(Path::new(path), cfg)?)
         }
-        FuzzerMode::Drizzler => return Err(io::Error::other("The DRIZZLER fuzzer is not ported yet")),
+        #[cfg(feature = "drizzler")]
+        FuzzerMode::Drizzler => Box::new(drizzler::Drizzler::new(cfg, seed)?),
+        #[cfg(not(feature = "drizzler"))]
+        FuzzerMode::Drizzler => {
+            return Err(io::Error::other(
+                "The DRIZZLER fuzzer is not in this build: it needs the `drizzler` feature, and keystone with it",
+            ))
+        }
     })
 }
 
