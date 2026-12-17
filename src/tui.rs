@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use clap::ValueEnum;
+use iced_x86::{Decoder, DecoderError, DecoderOptions, Formatter, IntelFormatter};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Stylize};
@@ -92,7 +93,19 @@ pub fn run(
                 slow.disk_free = disk_free(&cfg.workdir);
             }
             let stopping = stop.load(Ordering::Relaxed);
-            terminal.draw(|frame| draw(frame, &header, slots, &workers, &slow, begin.elapsed(), stopping))?;
+            terminal.draw(|frame| {
+                let bitness = cfg.exec_mode.bitness();
+                draw(
+                    frame,
+                    &header,
+                    bitness,
+                    slots,
+                    &workers,
+                    &slow,
+                    begin.elapsed(),
+                    stopping,
+                )
+            })?;
             if over {
                 return Ok(());
             }
@@ -189,6 +202,27 @@ fn shorten(range: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// What a CPU would read in these bytes: a clue of where the worker is in the instruction
+/// set, not a result. Decoded here, for the few workers on screen, never in a worker.
+fn disasm(insn: &[u8], bitness: u32) -> String {
+    let mut decoder = Decoder::new(bitness, insn, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return String::new();
+    }
+    let decoded = decoder.decode();
+    if decoded.is_invalid() {
+        // the search also runs the first bytes of longer instructions
+        return match decoder.last_error() {
+            DecoderError::NoMoreBytes => "(incomplete)",
+            _ => "(invalid)",
+        }
+        .to_string();
+    }
+    let mut text = String::new();
+    IntelFormatter::new().format(&decoded, &mut text);
+    text
+}
+
 /// The bytes of an instruction, the one the search is moving standing out.
 fn insn_line(worker: &Snapshot) -> Line<'static> {
     const SHOWN: usize = 15;
@@ -207,9 +241,11 @@ fn insn_line(worker: &Snapshot) -> Line<'static> {
     Line::from(spans)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     frame: &mut Frame,
     header: &str,
+    bitness: u32,
     slots: &[u32],
     workers: &[Snapshot],
     slow: &Slow,
@@ -285,6 +321,7 @@ fn draw(
                 Line::from(worker.completion.map(|rate| format!("{rate:.4}%")).unwrap_or_default()).right_aligned(),
             ),
             Cell::from(insn),
+            Cell::from(disasm(&worker.insn, bitness).cyan()),
             Cell::from(shorten(&worker.range).dim()),
         ]);
         if worker.end.is_some() {
@@ -302,6 +339,7 @@ fn draw(
         Constraint::Length(10),
         Constraint::Length(46),
         Constraint::Fill(1),
+        Constraint::Length(15),
     ];
     let header_row = Row::new(vec![
         Cell::from("id"),
@@ -311,6 +349,7 @@ fn draw(
         Cell::from(Line::from("insn").right_aligned()),
         Cell::from(Line::from("done").right_aligned()),
         Cell::from("current insn"),
+        Cell::from("disassembly"),
         Cell::from("range"),
     ])
     .bold();

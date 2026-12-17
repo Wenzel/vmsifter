@@ -15,7 +15,7 @@ drizzler = ["dep:hexpatch-keystone"]
 clap = { version = "4", features = ["derive", "env"] }
 # SIGINT and SIGTERM must end in the teardown of the parent VM
 ctrlc = { version = "3", features = ["termination"] }
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
 # The assembler of the Python version (keystone-engine 0.9.2), built from the sources in the crate.
 # GPL-2.0, as the Python package is.
 hexpatch-keystone = { version = "0.9.4", optional = true }
