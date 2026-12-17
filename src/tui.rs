@@ -19,7 +19,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Row, Table};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 use vmsifter::config::{Config, FuzzerMode};
 use vmsifter::worker::{End, Snapshot, Status};
@@ -223,6 +223,64 @@ fn disasm(insn: &[u8], bitness: u32) -> String {
     text
 }
 
+/// How far each worker is in its share of the search space, in percent, how far the whole
+/// search is, and the seconds left at the pace it has had. The shares are equal, to one first
+/// byte: the whole is their mean. `None` for a fuzzer that cannot tell where it is.
+fn campaign(workers: &[Snapshot], elapsed: Duration) -> Option<(Vec<f64>, f64, Option<f64>)> {
+    let done = |worker: &Snapshot| match worker.end {
+        Some(End::Complete) => Some(100.0),
+        _ => worker
+            .completion
+            .filter(|rate| rate.is_finite())
+            .map(|rate| rate.clamp(0.0, 100.0)),
+    };
+    let rates: Vec<f64> = workers.iter().map(done).collect::<Option<_>>()?;
+    let overall = rates.iter().sum::<f64>() / rates.len().max(1) as f64;
+    // over with its last worker: the one that needs the longest for what is left of its share.
+    // The search does not advance evenly, some ranges are skipped and others dense: an order
+    // of magnitude, not a date.
+    let left = workers
+        .iter()
+        .zip(&rates)
+        .filter(|(worker, _)| worker.end.is_none())
+        .map(|(_, &rate)| (rate > 0.0).then(|| elapsed.as_secs_f64() * (100.0 - rate) / rate))
+        .try_fold(0.0, |longest: f64, left| Some(longest.max(left?)));
+    Some((rates, overall, left))
+}
+
+/// The search space on the width of the screen, cut in the shares of the workers: each one
+/// fills its own, and says under it what it is.
+fn search_space(workers: &[Snapshot], rates: &[f64], width: usize) -> [Line<'static>; 2] {
+    let (mut bars, mut labels) = (Vec::new(), Vec::new());
+    // a separator between two shares, and what the division leaves to the first ones
+    let cells = width.saturating_sub(workers.len() - 1);
+    for (id, (worker, &rate)) in workers.iter().zip(rates).enumerate() {
+        let share = cells / workers.len() + usize::from(id < cells % workers.len());
+        let color = match &worker.end {
+            None => Color::Cyan,
+            Some(End::Complete | End::MaxInsn) => Color::Green,
+            Some(End::Stopped) => Color::Yellow,
+            Some(End::InjectorGone | End::Failed(_)) => Color::Red,
+        };
+        let filled = ((rate / 100.0 * share as f64) as usize).min(share);
+        // where the worker is: seen even when its share is far from its first cell
+        let cursor = usize::from(worker.end.is_none() && filled < share);
+        bars.push("█".repeat(filled).fg(color));
+        bars.push("▌".repeat(cursor).fg(color).bold());
+        bars.push("░".repeat(share - filled - cursor).dim());
+        let label: String = format!("{id} {} {rate:.4}%", shorten(&worker.range))
+            .chars()
+            .take(share)
+            .collect();
+        labels.push(format!("{label:<share$}").fg(color));
+        if id + 1 < workers.len() {
+            bars.push("│".dim());
+            labels.push(" ".into());
+        }
+    }
+    [Line::from(bars), Line::from(labels)]
+}
+
 /// The bytes of an instruction, the one the search is moving standing out.
 fn insn_line(worker: &Snapshot) -> Line<'static> {
     const SHOWN: usize = 15;
@@ -259,14 +317,32 @@ fn draw(
     let mut exits: Vec<(&str, u64)> = general.into_iter().collect();
     exits.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
 
-    // one line per worker or exit type, in their borders
-    let [top, table, middle] = Layout::vertical([
+    let progress = campaign(workers, elapsed);
+    // one line per worker or exit type, in their borders; the search space at the bottom
+    let [top, table, middle, _, space] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(workers.len() as u16 + 3),
         Constraint::Length(exits.len().max(6) as u16 + 2),
+        Constraint::Fill(1),
+        Constraint::Length(if progress.is_some() { 4 } else { 0 }),
     ])
     .areas(frame.area());
     let [run, exit_types] = Layout::horizontal([Constraint::Length(46), Constraint::Fill(1)]).areas(middle);
+
+    if let Some((rates, overall, left)) = &progress {
+        let left = match left {
+            Some(left) if running(workers).count() > 0 => {
+                format!(" · about {} left at this pace", duration(*left))
+            }
+            _ => String::new(),
+        };
+        let title = format!(" Search space · {overall:.4}%{left} ");
+        let lines = search_space(workers, rates, space.width.saturating_sub(2) as usize);
+        frame.render_widget(
+            Paragraph::new(lines.to_vec()).block(Block::bordered().title(title)),
+            space,
+        );
+    }
 
     let state = if stopping {
         " stopping ".black().on_yellow()
