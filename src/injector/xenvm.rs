@@ -210,7 +210,7 @@ pub struct XenVm {
     pcpus: Vec<u32>,
     stop: &'static AtomicBool,
     // Created for the first injector: what can be refused before, is, with no VM to destroy.
-    // Dropped by the executor after the last injector: the forks need their parent.
+    // Dropped with the backend, after the last injector: the forks need their parent.
     parent: OnceCell<(u32, ParentVm)>,
 }
 
@@ -352,25 +352,45 @@ impl SocketInjector {
         let listener = Socket::new(Domain::UNIX, Type::SEQPACKET, None)?;
         listener.bind(&SockAddr::unix(socket)?)?;
         listener.listen(1)?;
-        listener.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+        // the wait for an injector is cut in slices, between which a stop is seen
+        listener.set_read_timeout(Some(STOP_POLL))?;
 
         cmd.arg("--socket").arg(socket).stderr(io::stdout());
-        // Own process group: CTRL-C in the terminal must not reach the injector. It has no
-        // signal handler, and killed it leaves its fork VM behind: we stop it (see drop).
+        // Own process group: CTRL-C in the terminal must not reach the injector, which would
+        // end under its worker. The worker sees the stop first, then we stop it (see drop).
         cmd.process_group(0);
-        let child = cmd.spawn().map_err(|e| failed(&cmd, e))?;
-        // from here the injector is stopped on error
-        let mut injector = match listener.accept() {
-            Ok((conn, _)) => Self { conn, child, stop },
-            Err(e) => {
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(failed(&cmd, format!("did not connect to {}: {e}", socket.display())));
+        let mut child = cmd.spawn().map_err(|e| failed(&cmd, e))?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let conn = loop {
+            let why = match listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if stop.load(Ordering::Relaxed) {
+                        "stopped".to_string()
+                    } else if Instant::now() > deadline {
+                        format!("nothing after {CONNECT_TIMEOUT:?}")
+                    } else {
+                        continue;
+                    }
+                }
+                Err(e) => e.to_string(),
+            };
+            // Not killed at once: it forks the parent VM as soon as it is connected, which it
+            // may be by now, and only destroys its fork when it is asked to end.
+            if !terminate(&mut child) {
+                eprintln!("Injector did not stop, killed: its fork VM may be left behind");
             }
+            return Err(failed(&cmd, format!("did not connect to {}: {why}", socket.display())));
         };
-        // An injector whose VM hangs never answers: the wait is cut in slices, between which
-        // a stop is seen, so that the run still ends and the VMs are destroyed.
+        // from here the injector is stopped on error
+        let mut injector = Self { conn, child, stop };
+        // An injector whose VM hangs never answers: this wait is cut in slices as well, so that
+        // the run still ends and the VMs are destroyed.
         injector.conn.set_read_timeout(Some(STOP_POLL))?;
         // result of the injector's own setup: no instruction of ours ran yet
         injector.recv()?;
@@ -448,6 +468,33 @@ mod tests {
         assert_eq!(name, "test-hvm32-vmsifter-abc");
         assert_eq!(cfg, "name=\"test-hvm32-vmsifter-abc\"\ntype=\"hvm\"\nvcpus=1");
         assert_eq!(rename_vm("type=\"hvm\"", "abc"), None);
+    }
+
+    /// Stopped while it has not connected: at once, and with the signal it can clean up on.
+    #[test]
+    fn injector_that_does_not_connect_is_stopped() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let dir = env::temp_dir().join(format!("vmsifter-test-no-connect-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(&dir).args([
+            "-c",
+            "trap 'touch terminated; exit' TERM; touch ready; while :; do sleep 0.05; done",
+        ]);
+        let begin = Instant::now();
+        let result = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !dir.join("ready").exists() && begin.elapsed() < CONNECT_TIMEOUT {
+                    sleep(Duration::from_millis(10));
+                }
+                STOP.store(true, Ordering::Relaxed);
+            });
+            SocketInjector::new(cmd, &dir.join("injector.sock"), &STOP)
+        });
+        assert!(result.is_err());
+        assert!(begin.elapsed() < CONNECT_TIMEOUT / 2, "{:?}", begin.elapsed());
+        assert!(dir.join("terminated").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
