@@ -4,16 +4,17 @@
 //! Xen backend: one parent XTF VM for the run, and per worker a C injector
 //! process (injector/main.c) that forks the parent and executes our instructions in the fork.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+use std::{env, fs};
 
 use socket2::{Domain, SockAddr, Socket, Type};
 
@@ -39,6 +40,61 @@ fn check(cmd: &mut Command) -> io::Result<()> {
     } else {
         Err(failed(cmd, status))
     }
+}
+
+/// `check`, given up when `stop` is set: a setup whose guest never gets ready would wait for ever.
+fn check_until(cmd: &mut Command, stop: &AtomicBool) -> io::Result<()> {
+    let mut child = cmd.spawn().map_err(|e| failed(cmd, e))?;
+    loop {
+        match child.try_wait().map_err(|e| failed(cmd, e))? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => return Err(failed(cmd, status)),
+            None if stop.load(Ordering::Relaxed) => {
+                terminate(&mut child);
+                return Err(failed(cmd, "stopped"));
+            }
+            None => sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Ask a process to end (the C injector destroys its fork VM on SIGTERM), then make it.
+/// False when it had to be killed, or could not be.
+fn terminate(child: &mut Child) -> bool {
+    let exited = |child: &mut Child| {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while let Ok(None) = child.try_wait() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        true
+    };
+    // SAFETY: a signal to a child that has not been waited for: its PID is still its own
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    if exited(child) {
+        return true;
+    }
+    // behind sudo it may be out of our reach: not waited for without limit either
+    let _ = child.kill();
+    exited(child);
+    false
+}
+
+/// A program as we would run it: `sudo` looks it up in its own `secure_path`, where an
+/// injector found through PATH may not be.
+fn resolve(program: &Path) -> PathBuf {
+    if program.components().count() > 1 {
+        return program.to_path_buf();
+    }
+    env::var_os("PATH")
+        .and_then(|paths| {
+            env::split_paths(&paths)
+                .map(|dir| dir.join(program))
+                .find(|path| path.is_file())
+        })
+        .unwrap_or_else(|| program.to_path_buf())
 }
 
 fn stdout_of(cmd: &mut Command) -> io::Result<Vec<u8>> {
@@ -151,17 +207,16 @@ fn available_pcpus(topology: &str, pools: &str, dom0_vcpus: &str, core_type: Cor
 
 pub struct XenVm {
     cfg: Config,
-    domid: u32,
     pcpus: Vec<u32>,
     stop: &'static AtomicBool,
-    // dropped by the executor after the last injector: the forks need their parent
-    _parent: ParentVm,
+    // Created for the first injector: what can be refused before, is, with no VM to destroy.
+    // Dropped by the executor after the last injector: the forks need their parent.
+    parent: OnceCell<(u32, ParentVm)>,
 }
 
 impl XenVm {
-    /// Create the parent VM and run it until it is ready to be forked.
+    /// The PCPUs of the host that workers can use. No VM yet.
     pub fn new(cfg: &Config, stop: &'static AtomicBool) -> io::Result<Self> {
-        // before anything is created: a host that is not set up for it is not fuzzed
         let topology = stdout_of(Command::new("xl").args(["info", "-n"]))?;
         let pools = stdout_of(Command::new("xl").args(["cpupool-list", "-c"]))?;
         let dom0 = stdout_of(Command::new("xl").args(["vcpu-list", "Domain-0"]))?;
@@ -178,7 +233,19 @@ impl XenVm {
                 cfg.core_type
             )));
         }
+        let mut cfg = cfg.clone();
+        cfg.injector_path = resolve(&cfg.injector_path);
+        Ok(Self {
+            cfg,
+            pcpus,
+            stop,
+            parent: OnceCell::new(),
+        })
+    }
 
+    /// Create the parent VM and run it until it is ready to be forked.
+    fn create_parent(&self) -> io::Result<(u32, ParentVm)> {
+        let cfg = &self.cfg;
         // only needed when hwp is used, otherwise already set from the Xen command line
         let _ = Command::new("sudo")
             .args(["xenpm", "set-cpufreq-cppc", "performance"])
@@ -226,15 +293,9 @@ impl XenVm {
                 setup.arg(flag);
             }
         }
-        check(&mut setup)?;
+        check_until(&mut setup, self.stop)?;
         eprintln!("Parent VM: {domid}");
-        Ok(Self {
-            cfg: cfg.clone(),
-            domid,
-            pcpus,
-            stop,
-            _parent: parent,
-        })
+        Ok((domid, parent))
     }
 }
 
@@ -247,10 +308,17 @@ impl Backend for XenVm {
     }
 
     fn injector(&self, pcpu: u32) -> io::Result<Box<dyn Injector>> {
+        let domid = match self.parent.get() {
+            Some((domid, _)) => *domid,
+            None => {
+                let parent = self.create_parent()?;
+                self.parent.get_or_init(|| parent).0
+            }
+        };
         let mut cmd = Command::new(&self.cfg.injector_path);
         cmd.args([
             "--domid",
-            &self.domid.to_string(),
+            &domid.to_string(),
             "--insn-buf-size",
             &self.cfg.insn_buf_size.to_string(),
         ])
@@ -310,7 +378,8 @@ impl SocketInjector {
     }
 
     fn recv(&mut self) -> io::Result<ExecResult> {
-        let mut msg = [0; MSG_SIZE];
+        // one byte more than a message: a longer one is cut to the buffer, and would pass for one
+        let mut msg = [0; MSG_SIZE + 1];
         let read = loop {
             match self.conn.read(&mut msg) {
                 Err(e)
@@ -330,14 +399,15 @@ impl SocketInjector {
             }
         };
         match read {
-            MSG_SIZE => Ok(ExecResult::from_bytes(&msg)),
+            MSG_SIZE => Ok(ExecResult::from_bytes(msg.first_chunk().unwrap())),
             0 => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Injector has closed the communication",
             )),
             // injector built with a different InjectorResultMessage layout ?
             n => Err(io::Error::other(format!(
-                "Injector sent {n} bytes, expected a {MSG_SIZE} bytes message"
+                "Injector sent {}{n} bytes, expected a {MSG_SIZE} bytes message",
+                if n > MSG_SIZE { "at least " } else { "" }
             ))),
         }
     }
@@ -357,9 +427,10 @@ impl Drop for SocketInjector {
         let deadline = Instant::now() + STOP_TIMEOUT;
         while let Ok(None) = self.child.try_wait() {
             if Instant::now() > deadline {
-                eprintln!("Injector did not stop, killing it: its fork VM may be left behind");
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                // It only looks at its socket on a VMEXIT, which a guest that hangs does not give.
+                if !terminate(&mut self.child) {
+                    eprintln!("Injector did not stop, killed: its fork VM may be left behind");
+                }
                 return;
             }
             sleep(Duration::from_millis(10));

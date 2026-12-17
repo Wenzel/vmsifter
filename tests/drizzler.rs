@@ -302,6 +302,7 @@ fn a_first_test_larger_than_the_buffer_fails_the_run() {
         "{stderr}"
     );
     // before any parent VM is created
-    assert!(!host.join("calls").exists());
+    let calls = fs::read_to_string(host.join("calls")).unwrap();
+    assert!(!calls.contains("xl create"), "{calls}");
     fs::remove_dir_all(host).unwrap();
 }

@@ -12,7 +12,7 @@ VMSifter uses a two-tier architecture: a **Rust crate** (`src/`) for orchestrati
 
 1. Parses the configuration (`src/config.rs`), creates the workdir, writes `config.txt` (the settings, with the seed of the run) and `cpuinfo`
 2. Installs a SIGINT/SIGTERM handler setting a stop flag the workers check
-3. Creates the injector backend (`injector::backend()`); with Xen, this creates the parent VM
+3. Creates the injector backend (`injector::backend()`); with Xen, this reads the CPU topology. The parent VM is created with the first injector, once the fuzzers have been checked
 4. Asks the backend for the slots workers can run on (`Backend::slots()`): with Xen, the available physical CPUs (PCPUs), one per core of the configured type (`core_type`), excluding the cores Dom0 runs on
 5. Creates one injector per slot (`Backend::injector()`), one after the other
 6. Spawns one worker thread per injector, each creating its own fuzzer (`fuzzer::new(cfg, seed, id, nb_workers)`), which takes its share of the search space
@@ -46,7 +46,7 @@ Every backend expresses its results as the VMEXIT the Xen injector would report.
 
 #### XenVm (`xenvm.rs`)
 
-- **Once per run** (`XenVm::new()`): saves the output of `dmidecode` to the workdir, copies the XTF test VM configuration (`{xtf_path}/tests/vmsifter/test-{xl_config}-vmsifter.cfg`) to `{workdir}/parent_vm.cfg` with a VM name unique to the run, creates the "parent" VM paused (`xl create -p`), and runs the C injector's `--setup` mode on it. The parent VM configures performance counters and CPU features through a magic CPUID leaf (`0x13371337`), and has its registers initialized with canary values (`0x1100 + register_offset`). The parent VM is destroyed (`xl destroy`) when the backend is dropped.
+- **Once per run** (with the first injector): saves the output of `dmidecode` to the workdir, copies the XTF test VM configuration (`{xtf_path}/tests/vmsifter/test-{xl_config}-vmsifter.cfg`) to `{workdir}/parent_vm.cfg` with a VM name unique to the run, creates the "parent" VM paused (`xl create -p`), and runs the C injector's `--setup` mode on it. The parent VM configures performance counters and CPU features through a magic CPUID leaf (`0x13371337`), and has its registers initialized with canary values (`0x1100 + register_offset`). The parent VM is destroyed (`xl destroy`) when the backend is dropped.
 - **Per worker** (`SocketInjector`): listens on `{workdir}/injector_{pcpu}.sock`, spawns the C injector with `--socket`, `--domid`, `--insn-buf-size`, `--pin-cpu` and `--mtf` (`--drizzler` instead for the Drizzler fuzzer), and waits up to 30 seconds for it to connect. The C injector forks the parent VM using `xc_memshr_fork()` (lightweight copy-on-write clone) and pins the fork to the PCPU via `xl vcpu-pin`.
 - **Shutdown**: dropping the injector closes the socket; the C injector then destroys its fork VM and exits. It is killed if still running after 5 seconds. C injectors run in their own process group, so that CTRL-C in the terminal reaches `vmsifter` only.
 

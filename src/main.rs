@@ -48,16 +48,20 @@ fn run(cfg: &Config) -> io::Result<()> {
     } else {
         cfg.jobs as usize
     };
-    // A wrong fuzzer setting is reported before a parent VM is created for nothing. For the
-    // tunnel, each worker: its start depends on its share of the search space.
-    let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel { jobs } else { 1 };
-    for worker in 0..checked {
-        fuzzer::new(cfg, seed, worker, checked)?;
-    }
 
     // Declared before the injectors, so dropped after them, on every path out of this function.
     let backend = injector::backend(cfg, &STOP)?;
     let slots = backend.slots(jobs)?;
+    // A wrong fuzzer setting is reported before a parent VM is created for nothing. For the
+    // tunnel, each worker: its start depends on its share of the search space.
+    let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel {
+        slots.len()
+    } else {
+        1
+    };
+    for worker in 0..checked {
+        fuzzer::new(cfg, seed, worker, slots.len())?;
+    }
     // one after the other: Xen forks the parent VM for each of them
     let injectors = slots
         .iter()

@@ -5,7 +5,8 @@
 //! line, same socket protocol, a model instead of a VM.
 //!
 //! `--setup`: succeeds, or fails when DUMMY_INJECTOR_FAIL_SETUP is set.
-//! DUMMY_INJECTOR_STALL: connects, then never answers an instruction, like an injector whose VM hangs.
+//! DUMMY_INJECTOR_STALL: `setup` never ends the setup, `exec` never answers an instruction,
+//! like an injector whose VM hangs.
 //! `--socket <path>`: answers instructions until the socket is closed.
 //!
 //! The model is a disassembler, 64-bit when VMSIFTER_X86__EXEC_MODE is 64, 32-bit
@@ -167,7 +168,7 @@ fn serve(socket: &str) -> io::Result<()> {
         if n == 0 {
             break;
         }
-        if env::var_os("DUMMY_INJECTOR_STALL").is_some() {
+        if env::var("DUMMY_INJECTOR_STALL").as_deref() == Ok("exec") {
             loop {
                 std::thread::park();
             }
@@ -192,6 +193,11 @@ fn serve(socket: &str) -> io::Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--setup") {
+        if env::var("DUMMY_INJECTOR_STALL").as_deref() == Ok("setup") {
+            loop {
+                std::thread::park();
+            }
+        }
         return if env::var_os("DUMMY_INJECTOR_FAIL_SETUP").is_some() {
             ExitCode::FAILURE
         } else {

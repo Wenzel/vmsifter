@@ -15,8 +15,8 @@ pub trait Injector: Send {
     fn exec(&mut self, insn: &[u8]) -> io::Result<ExecResult>;
 }
 
-/// What the injectors of a run share (Xen: the parent VM). Created once,
-/// dropped after the last injector.
+/// What the injectors of a run share (Xen: the parent VM, created for the first of them).
+/// Created once, dropped after the last injector.
 pub trait Backend {
     /// Where workers can run, at most `jobs` of them (Xen: PCPU numbers).
     fn slots(&self, jobs: usize) -> io::Result<Vec<u32>>;

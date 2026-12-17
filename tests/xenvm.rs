@@ -107,7 +107,7 @@ fn parent_is_destroyed_when_its_setup_fails() {
 #[test]
 fn sigint_ends_a_run_whose_injectors_do_not_answer() {
     let host = fake_host("stall");
-    let mut child = vmsifter(&host).env("DUMMY_INJECTOR_STALL", "1").spawn().unwrap();
+    let mut child = vmsifter(&host).env("DUMMY_INJECTOR_STALL", "exec").spawn().unwrap();
     // each worker has sent its first instruction, and waits
     let deadline = Instant::now() + Duration::from_secs(20);
     while !host.join("workdir/worker_1.log").exists() {
@@ -128,6 +128,28 @@ fn sigint_ends_a_run_whose_injectors_do_not_answer() {
 }
 
 #[test]
+fn sigint_ends_a_setup_that_does_not() {
+    let host = fake_host("stall-setup");
+    let mut child = vmsifter(&host).env("DUMMY_INJECTOR_STALL", "setup").spawn().unwrap();
+    // the parent VM exists, its setup is next
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(host.join("calls")).is_ok_and(|calls| calls.contains("xl domid")) {
+        assert!(Instant::now() < deadline, "no parent VM");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    // not a run that went well, but one that ends, its parent VM destroyed
+    assert!(!child.wait().unwrap().success());
+    assert_parent_lifecycle(&host);
+    fs::remove_dir_all(host).unwrap();
+}
+
+#[test]
 fn a_tunnel_no_worker_can_start_creates_no_vm() {
     let host = fake_host("tunnel-starts");
     // behind a prefix, the workers after the first one start from a single byte: too short
@@ -137,7 +159,16 @@ fn a_tunnel_no_worker_can_start_creates_no_vm() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(!host.join("calls").exists(), "{:?}", xl_calls(&host));
+    let calls = xl_calls(&host);
+    assert!(!calls.iter().any(|call| call.starts_with("xl create")), "{calls:?}");
+
+    // more jobs than first bytes to share, on a host with room for 2 workers: 2 are run
+    let output = common::vmsifter(&host)
+        .args(["-m", "TUNNEL", "--jobs", "512", "--max-insn", "10"])
+        .env("FAKE_MAX_CPU_ID", "3")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     fs::remove_dir_all(host).unwrap();
 }
 
