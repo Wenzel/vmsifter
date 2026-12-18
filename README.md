@@ -191,7 +191,8 @@ target/release/vmsifter -i DISASM -m RANDOM --max-insn 100000
 
 `csvdiff a.csv b.csv` compares two results files of any size row by row, leaving out what
 changes from one run to the next on the same CPU (performance counters, order of the
-registers, `insn_info` of I/O exits, values read by `RDTSC`, `RDTSCP`, `RDRAND` and `RDSEED`).
+registers, `insn_info` of I/O exits, `cpu_len` of hardware exceptions, values read by `RDTSC`,
+`RDTSCP`, `RDRAND` and `RDSEED`).
 Exit status: 0 same, 1 different, 2 cannot compare.
 
 Two tunnel runs log the same rows, but the rows of an entry can be in the file of any worker,
