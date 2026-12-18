@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 use super::Fuzzer;
 use crate::config::{Config, FuzzerMode};
-use crate::hex;
 use crate::output::CsvOutput;
 use crate::result::{ExecResult, EPT_EXECUTE, EXIT_EPT};
+use crate::{hex, hex_spaced};
 
 /// Results that look the same before the search skips ahead in the marker byte.
 const SIMILAR_RESULTS: u32 = 0xA;
@@ -441,8 +441,7 @@ impl Fuzzer for Tunnel {
 
     /// The instruction with its marker byte highlighted, and the completion rate: `00 [c0] 00  | 0.2930%`.
     fn progress(&self) -> String {
-        let bytes: Vec<String> = self.buf[..self.len].iter().map(|b| format!("{b:02x}")).collect();
-        let text = bytes.join(" ");
+        let text = hex_spaced(&self.buf[..self.len]);
         // during a backwards search the marker can be after the end of the instruction
         let stop = (self.marker * 3).min(text.len());
         let end = (stop + 2).min(text.len());

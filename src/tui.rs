@@ -342,14 +342,7 @@ fn draw(
             Cell::from(insn),
             Cell::from(disasm(&worker.insn, bitness).cyan()),
             Cell::from(match entries {
-                Some(_) => worker
-                    .entry
-                    .iter()
-                    .flatten()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .into(),
+                Some(_) => vmsifter::hex_spaced(worker.entry.as_deref().unwrap_or_default()).into(),
                 None => shorten(&worker.range).dim(),
             }),
         ]);

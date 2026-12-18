@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{Config, FuzzerMode};
+use crate::hex_spaced;
 use crate::output::CsvOutput;
 use crate::result::ExecResult;
 
@@ -36,13 +37,7 @@ pub trait Fuzzer: Send {
     /// Where the search is, for the log.
     fn progress(&self) -> String {
         // the bytes, padded to the 15 of the longest x86 instruction
-        let bytes: Vec<String> = self
-            .current()
-            .unwrap_or_default()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        format!("{:<44}", bytes.join(" "))
+        format!("{:<44}", hex_spaced(self.current().unwrap_or_default()))
     }
 }
 

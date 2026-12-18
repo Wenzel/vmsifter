@@ -6,7 +6,7 @@
 //!
 //!     VMSIFTER_PYTHON=/path/to/python cargo test --release --test tunnel -- --ignored --nocapture
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::{env, fs};
 
@@ -281,18 +281,23 @@ fn more_workers_than_entries_is_not_an_error() {
     assert!(disasm_rows("entries-few", 8, &args) == alone);
 }
 
+/// `vmsifter` on the fake host for a search by 3 workers, up to 1 prefix out of `26` and `66`,
+/// the instructions sent to each injector written to its trace.
+fn three_workers(host: &Path) -> Command {
+    let mut cmd = common::vmsifter(host);
+    cmd.args(["-m", "TUNNEL", "--jobs", "3", "--max-prefix-count", "1"])
+        .args(["--prefix", "[0x26, 0x66]"])
+        .env("FAKE_MAX_CPU_ID", "4")
+        .env("DUMMY_INJECTOR_MODEL", "hash:11:2")
+        .env("DUMMY_INJECTOR_TRACE", "1");
+    cmd
+}
+
 /// Every instruction run starts with an entry: no more prefixes than asked, then a byte that is not one.
 #[test]
 fn no_instruction_is_a_prefix_alone_or_has_too_many() {
     let host = fake_host("tunnel-prefixes");
-    let output = common::vmsifter(&host)
-        .args(["-m", "TUNNEL", "--jobs", "3", "--max-prefix-count", "1"])
-        .args(["--prefix", "[0x26, 0x66]"])
-        .env("FAKE_MAX_CPU_ID", "4")
-        .env("DUMMY_INJECTOR_MODEL", "hash:11:2")
-        .env("DUMMY_INJECTOR_TRACE", "1")
-        .output()
-        .unwrap();
+    let output = three_workers(&host).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let mut first_bytes = vec![];
     for pcpu in 2..5 {
@@ -313,20 +318,12 @@ fn no_instruction_is_a_prefix_alone_or_has_too_many() {
     fs::remove_dir_all(host).unwrap();
 }
 
-/// A search by 3 workers, up to 1 prefix out of `26` and `66`: the fake host, what `vmsifter`
-/// printed, and the entry lines of the worker logs as (entry, executions), those of the
-/// finished entries then those of the unfinished ones.
+/// The search of `three_workers`: the fake host, what `vmsifter` printed, and the entry lines
+/// of the worker logs as (entry, executions), those of the finished entries then those of the
+/// unfinished ones.
 fn entry_lines(test: &str, args: &[&str]) -> (PathBuf, String, [Vec<(String, u64)>; 2]) {
     let host = fake_host(test);
-    let output = common::vmsifter(&host)
-        .args(["-m", "TUNNEL", "--jobs", "3", "--max-prefix-count", "1"])
-        .args(["--prefix", "[0x26, 0x66]"])
-        .args(args)
-        .env("FAKE_MAX_CPU_ID", "4")
-        .env("DUMMY_INJECTOR_MODEL", "hash:11:2")
-        .env("DUMMY_INJECTOR_TRACE", "1")
-        .output()
-        .unwrap();
+    let output = three_workers(&host).args(args).output().unwrap();
     let printed = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(output.status.success(), "{printed}");
     let mut entries = [vec![], vec![]];

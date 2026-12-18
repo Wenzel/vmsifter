@@ -172,7 +172,12 @@ pub fn run(
     let outcome = fuzz();
     // an entry cut short has its line as well: the lines add up to the executions of the worker
     if let Some(unfinished) = &entry {
-        let line = entry_line("Unfinished entry", unfinished, stats.nb_insn - before_entry, entry_begin);
+        let line = entry_line(
+            "Unfinished entry",
+            unfinished,
+            stats.nb_insn - before_entry,
+            entry_begin,
+        );
         writeln!(log, "{line}")?;
     }
     {
