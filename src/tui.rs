@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -41,11 +41,13 @@ struct Slow {
 }
 
 /// Draw until `finished` says the workers are. `q` and CTRL-C set `stop`.
+/// `entries`: when the workers share a list of them, the number of the next one, and how many there are.
 pub fn run(
     cfg: &Config,
     seed: u64,
     slots: &[u32],
     statuses: &[Status],
+    entries: Option<(&AtomicU64, u64)>,
     stop: &'static AtomicBool,
     finished: impl Fn() -> bool,
 ) -> io::Result<()> {
@@ -84,6 +86,8 @@ pub fn run(
     let mut frames = || -> io::Result<()> {
         loop {
             let over = finished();
+            // before the states: an entry taken since is not counted as done
+            let entries = entries.map(|(next, total)| (next.load(Ordering::Relaxed), total));
             // a copy of each worker's state: no lock is held while drawing
             let workers: Vec<Snapshot> = statuses.iter().map(|s| s.lock().unwrap().clone()).collect();
             if sampled.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
@@ -101,6 +105,7 @@ pub fn run(
                     bitness,
                     slots,
                     &workers,
+                    entries,
                     &slow,
                     begin.elapsed(),
                     stopping,
@@ -223,64 +228,6 @@ fn disasm(insn: &[u8], bitness: u32) -> String {
     text
 }
 
-/// How far each worker is in its share of the search space, in percent, how far the whole
-/// search is, and the seconds left at the pace it has had. The shares are equal, to one first
-/// byte: the whole is their mean. `None` for a fuzzer that cannot tell where it is.
-fn campaign(workers: &[Snapshot], elapsed: Duration) -> Option<(Vec<f64>, f64, Option<f64>)> {
-    let done = |worker: &Snapshot| match worker.end {
-        Some(End::Complete) => Some(100.0),
-        _ => worker
-            .completion
-            .filter(|rate| rate.is_finite())
-            .map(|rate| rate.clamp(0.0, 100.0)),
-    };
-    let rates: Vec<f64> = workers.iter().map(done).collect::<Option<_>>()?;
-    let overall = rates.iter().sum::<f64>() / rates.len().max(1) as f64;
-    // over with its last worker: the one that needs the longest for what is left of its share.
-    // The search does not advance evenly, some ranges are skipped and others dense: an order
-    // of magnitude, not a date.
-    let left = workers
-        .iter()
-        .zip(&rates)
-        .filter(|(worker, _)| worker.end.is_none())
-        .map(|(_, &rate)| (rate > 0.0).then(|| elapsed.as_secs_f64() * (100.0 - rate) / rate))
-        .try_fold(0.0, |longest: f64, left| Some(longest.max(left?)));
-    Some((rates, overall, left))
-}
-
-/// The search space on the width of the screen, cut in the shares of the workers: each one
-/// fills its own, and says under it what it is.
-fn search_space(workers: &[Snapshot], rates: &[f64], width: usize) -> [Line<'static>; 2] {
-    let (mut bars, mut labels) = (Vec::new(), Vec::new());
-    // a separator between two shares, and what the division leaves to the first ones
-    let cells = width.saturating_sub(workers.len() - 1);
-    for (id, (worker, &rate)) in workers.iter().zip(rates).enumerate() {
-        let share = cells / workers.len() + usize::from(id < cells % workers.len());
-        let color = match &worker.end {
-            None => Color::Cyan,
-            Some(End::Complete | End::MaxInsn) => Color::Green,
-            Some(End::Stopped) => Color::Yellow,
-            Some(End::InjectorGone | End::Failed(_)) => Color::Red,
-        };
-        let filled = ((rate / 100.0 * share as f64) as usize).min(share);
-        // where the worker is: seen even when its share is far from its first cell
-        let cursor = usize::from(worker.end.is_none() && filled < share);
-        bars.push("█".repeat(filled).fg(color));
-        bars.push("▌".repeat(cursor).fg(color).bold());
-        bars.push("░".repeat(share - filled - cursor).dim());
-        let label: String = format!("{id} {} {rate:.4}%", shorten(&worker.range))
-            .chars()
-            .take(share)
-            .collect();
-        labels.push(format!("{label:<share$}").fg(color));
-        if id + 1 < workers.len() {
-            bars.push("│".dim());
-            labels.push(" ".into());
-        }
-    }
-    [Line::from(bars), Line::from(labels)]
-}
-
 /// The bytes of an instruction, the one the search is moving standing out.
 fn insn_line(worker: &Snapshot) -> Line<'static> {
     const SHOWN: usize = 15;
@@ -306,6 +253,8 @@ fn draw(
     bitness: u32,
     slots: &[u32],
     workers: &[Snapshot],
+    // entries taken from the list, out of how many
+    entries: Option<(u64, u64)>,
     slow: &Slow,
     elapsed: Duration,
     stopping: bool,
@@ -317,29 +266,35 @@ fn draw(
     let mut exits: Vec<(&str, u64)> = general.into_iter().collect();
     exits.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
 
-    let progress = campaign(workers, elapsed);
-    // one line per worker or exit type, in their borders; the search space at the bottom
+    // one line per worker or exit type, in their borders; the entries at the bottom
     let [top, table, middle, _, space] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(workers.len() as u16 + 3),
         Constraint::Length(exits.len().max(6) as u16 + 2),
         Constraint::Fill(1),
-        Constraint::Length(if progress.is_some() { 4 } else { 0 }),
+        Constraint::Length(if entries.is_some() { 3 } else { 0 }),
     ])
     .areas(frame.area());
     let [run, exit_types] = Layout::horizontal([Constraint::Length(46), Constraint::Fill(1)]).areas(middle);
 
-    if let Some((rates, overall, left)) = &progress {
-        let left = match left {
-            Some(left) if running(workers).count() > 0 => {
-                format!(" · about {} left at this pace", duration(*left))
-            }
-            _ => String::new(),
-        };
-        let title = format!(" Search space · {overall:.4}%{left} ");
-        let lines = search_space(workers, rates, space.width.saturating_sub(2) as usize);
+    if let Some((taken, total)) = entries {
+        // Each worker asks for one entry more than the list has, and those being searched are
+        // not done: one per worker that runs, even before it says which, and the one a worker
+        // has left unfinished.
+        let searched = workers
+            .iter()
+            .filter(|worker| worker.end.is_none() || !worker.entry.is_empty())
+            .count() as u64;
+        let done = taken.min(total).saturating_sub(searched);
+        let width = space.width.saturating_sub(2) as usize;
+        let filled = (done as f64 / total as f64 * width as f64) as usize;
+        let title = format!(" Entries · {} / {} ", thousands(done), thousands(total));
         frame.render_widget(
-            Paragraph::new(lines.to_vec()).block(Block::bordered().title(title)),
+            Paragraph::new(Line::from(vec![
+                "█".repeat(filled).cyan(),
+                "░".repeat(width - filled).dim(),
+            ]))
+            .block(Block::bordered().title(title)),
             space,
         );
     }
@@ -393,12 +348,18 @@ fn draw(
             Cell::from(state.fg(color)),
             Cell::from(Line::from(speed).right_aligned()),
             Cell::from(Line::from(thousands(worker.nb_insn)).right_aligned()),
-            Cell::from(
-                Line::from(worker.completion.map(|rate| format!("{rate:.4}%")).unwrap_or_default()).right_aligned(),
-            ),
             Cell::from(insn),
             Cell::from(disasm(&worker.insn, bitness).cyan()),
-            Cell::from(shorten(&worker.range).dim()),
+            Cell::from(match entries {
+                Some(_) => worker
+                    .entry
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into(),
+                None => shorten(&worker.range).dim(),
+            }),
         ]);
         if worker.end.is_some() {
             row.dim()
@@ -412,7 +373,6 @@ fn draw(
         Constraint::Length(13),
         Constraint::Length(10),
         Constraint::Length(15),
-        Constraint::Length(10),
         Constraint::Length(46),
         Constraint::Fill(1),
         Constraint::Length(15),
@@ -423,10 +383,9 @@ fn draw(
         Cell::from("state"),
         Cell::from(Line::from("exec/s").right_aligned()),
         Cell::from(Line::from("insn").right_aligned()),
-        Cell::from(Line::from("done").right_aligned()),
         Cell::from("current insn"),
         Cell::from("disassembly"),
-        Cell::from("range"),
+        Cell::from(if entries.is_some() { "entry" } else { "range" }),
     ])
     .bold();
     frame.render_widget(
@@ -506,4 +465,134 @@ fn draw(
             .block(Block::bordered().title(" Exit types ")),
         exit_types,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+
+    /// A worker running `insn` in the search of `entry`.
+    fn searching(entry: &[u8], insn: &[u8]) -> Snapshot {
+        Snapshot {
+            range: "2940 entries".to_string(),
+            nb_insn: 1_000,
+            insn: insn.to_vec(),
+            entry: entry.to_vec(),
+            updated: Some(Instant::now()),
+            ..Default::default()
+        }
+    }
+
+    /// The lines of a screen of 160 columns.
+    fn screen(workers: &[Snapshot], entries: Option<(u64, u64)>) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        let slots: Vec<u32> = (0..workers.len() as u32).collect();
+        let elapsed = Duration::from_secs(60);
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    "",
+                    32,
+                    &slots,
+                    workers,
+                    entries,
+                    &Slow::default(),
+                    elapsed,
+                    false,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    /// The line under the one holding `title`.
+    fn under<'a>(lines: &'a [String], title: &str) -> &'a str {
+        let at = lines.iter().position(|line| line.contains(title)).unwrap();
+        &lines[at + 1]
+    }
+
+    /// What is in the column `title` of the table of the workers, for the first of them.
+    fn first_worker<'a>(lines: &'a [String], title: &str) -> &'a str {
+        let header = lines.iter().find(|line| line.contains("current insn")).unwrap();
+        under(lines, "current insn")[header.find(title).unwrap()..].trim_end_matches(['│', ' '])
+    }
+
+    #[test]
+    fn one_bar_for_the_run_entries_done_out_of_the_total() {
+        let workers: Vec<Snapshot> = [[0x26, 0x0F], [0x2E, 0x0F], [0x36, 0x0F], [0x3E, 0x0F]]
+            .iter()
+            .map(|entry| searching(entry, entry))
+            .collect();
+        // 1,474 entries taken from the list, of which the 4 being searched
+        let lines = screen(&workers, Some((1_474, 2_940)));
+        assert!(
+            lines.iter().any(|line| line.contains(" Entries · 1,470 / 2,940 ")),
+            "{lines:#?}"
+        );
+        // half of the 158 columns between the borders
+        let bar = under(&lines, " Entries ");
+        assert_eq!((bar.matches('█').count(), bar.matches('░').count()), (79, 79), "{bar}");
+
+        // first frame: 3 of the 4 workers have taken their entry, none has said which one yet
+        let lines = screen(&vec![Snapshot::default(); 4], Some((3, 2_940)));
+        assert!(
+            lines.iter().any(|line| line.contains(" Entries · 0 / 2,940 ")),
+            "{lines:#?}"
+        );
+
+        // over: each worker has asked for one more entry than the list has, and searches none
+        let workers = vec![
+            Snapshot {
+                end: Some(End::Complete),
+                ..Default::default()
+            };
+            4
+        ];
+        let lines = screen(&workers, Some((2_944, 2_940)));
+        assert!(
+            lines.iter().any(|line| line.contains(" Entries · 2,940 / 2,940 ")),
+            "{lines:#?}"
+        );
+        let bar = under(&lines, " Entries ");
+        assert_eq!((bar.matches('█').count(), bar.matches('░').count()), (158, 0), "{bar}");
+    }
+
+    #[test]
+    fn each_worker_line_shows_its_entry() {
+        let lines = screen(&[searching(&[0x26, 0x01], &[0x26, 0x01, 0xC0])], Some((247, 2_940)));
+        assert_eq!(first_worker(&lines, "entry"), "26 01");
+    }
+
+    #[test]
+    fn no_time_left_and_no_completion_of_a_worker() {
+        let lines = screen(&[searching(&[0x80], &[0x80, 0x00])], Some((129, 245)));
+        let text = lines.join("\n");
+        assert!(!text.contains("left"), "{text}");
+        // the only percentages are the shares of the exit types
+        assert!(!text.split("Exit types").next().unwrap().contains('%'), "{text}");
+        assert!(!under(&lines, " Entries ").contains('%'), "{text}");
+    }
+
+    /// A fixed split, RANDOM, CSV, DRIZZLER: the range of each worker, and no bar.
+    #[test]
+    fn search_without_entries() {
+        let worker = Snapshot {
+            range: "[0x00-0x3f]".to_string(),
+            ..searching(&[], &[0x0F, 0x0B])
+        };
+        let lines = screen(&[worker], None);
+        assert_eq!(first_worker(&lines, "range"), "[0x00-0x3f]");
+        let text = lines.join("\n");
+        assert!(!text.contains("Entries") && !text.contains('░'), "{text}");
+        assert!(!text.split("Exit types").next().unwrap().contains('%'), "{text}");
+    }
 }

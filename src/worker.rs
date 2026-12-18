@@ -23,8 +23,8 @@ pub struct Snapshot {
     /// The instruction being run, and the byte of it the search is moving.
     pub insn: Vec<u8>,
     pub marker: Option<usize>,
-    /// Share of the range covered so far, in percent.
-    pub completion: Option<f64>,
+    /// The entry being searched, empty when the worker has none: another search space, or the list is over.
+    pub entry: Vec<u8>,
     /// Executions per second since the previous snapshot.
     pub speed: u64,
     pub general: BTreeMap<String, u64>,
@@ -83,7 +83,11 @@ pub fn run(
     };
 
     writeln!(log, "Fuzzing range: {}", fuzzer.range_str())?;
-    status.lock().unwrap().range = fuzzer.range_str();
+    {
+        let mut snapshot = status.lock().unwrap();
+        snapshot.range = fuzzer.range_str();
+        snapshot.entry = fuzzer.entry().unwrap_or_default().to_vec();
+    }
     let begin = Instant::now();
     let mut refresh_begin = begin;
     let mut published = begin;
@@ -108,7 +112,8 @@ pub fn run(
                 snapshot.insn.clear();
                 snapshot.insn.extend_from_slice(insn);
                 snapshot.marker = fuzzer.marker();
-                snapshot.completion = fuzzer.completion();
+                snapshot.entry.clear();
+                snapshot.entry.extend_from_slice(fuzzer.entry().unwrap_or_default());
                 snapshot.general.clone_from(&stats.general);
                 published = Instant::now();
                 snapshot.updated = Some(published);
@@ -148,7 +153,7 @@ pub fn run(
         let mut snapshot = status.lock().unwrap();
         snapshot.nb_insn = stats.nb_insn;
         snapshot.general.clone_from(&stats.general);
-        snapshot.completion = fuzzer.completion();
+        snapshot.entry = fuzzer.entry().unwrap_or_default().to_vec();
         snapshot.end = Some(match &outcome {
             Err(e) => End::Failed(e.to_string()),
             Ok(()) if injector_gone => End::InjectorGone,
@@ -174,4 +179,42 @@ pub fn run(
     log.flush()?;
     csv.flush()?;
     outcome.map(|()| stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::{env, fs, process};
+
+    use clap::Parser;
+
+    use super::*;
+    use crate::{fuzzer, injector};
+
+    /// What the live view counts the entries done on: a worker says which entry it searches,
+    /// and has none once the list is over.
+    #[test]
+    fn snapshot_has_the_entry_being_searched() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let dir = env::temp_dir().join(format!("vmsifter-test-worker-entry-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let end = |args: &[&str]| {
+            let mut cfg = Config::parse_from([&["vmsifter", "--injector-mode", "DISASM"], args].concat());
+            cfg.workdir = dir.clone();
+            let mut injector = injector::backend(&cfg, &STOP).unwrap().injector(0).unwrap();
+            // the list from its entry 0f
+            let next = Arc::new(0x0F.into());
+            let mut fuzzer = fuzzer::new(&cfg, 0, 0, 1, &next).unwrap();
+            let status = Status::default();
+            run(0, &cfg, &mut *fuzzer, &mut *injector, &STOP, &status).unwrap();
+            let snapshot = status.lock().unwrap();
+            (snapshot.end.clone(), snapshot.entry.clone())
+        };
+        // 0f alone is incomplete: the search of this entry goes on
+        assert_eq!(end(&["--max-insn", "1"]), (Some(End::MaxInsn), vec![0x0F]));
+        // one byte and no more: each entry is one execution
+        assert_eq!(end(&["--insn-buf-size", "1"]), (Some(End::Complete), vec![]));
+        assert_eq!(end(&["--tunnel-fixed-split", "--max-insn", "1"]).1, vec![]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

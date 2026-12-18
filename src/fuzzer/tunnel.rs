@@ -307,6 +307,20 @@ impl Tunnel {
             }
         }
     }
+
+    /// Share of the search space covered so far, in percent.
+    fn completion(&self) -> f64 {
+        if self.done {
+            return 100.0;
+        }
+        if let Some((entries, _)) = &self.entries {
+            // the entries before this one, out of the whole list
+            return self.entry as f64 * 100.0 / entries.count() as f64;
+        }
+        let (first, last) = self.completion;
+        let current = leading(&self.buf[..self.len], self.precision);
+        (current as f64 - first as f64) * 100.0 / (last as f64 - first as f64)
+    }
 }
 
 /// Value of the first `precision` bytes, big endian, zeros after the last one.
@@ -371,17 +385,9 @@ impl Fuzzer for Tunnel {
         Some(self.marker)
     }
 
-    fn completion(&self) -> Option<f64> {
-        if self.done {
-            return Some(100.0);
-        }
-        if let Some((entries, _)) = &self.entries {
-            // the entries before this one, out of the whole list
-            return Some(self.entry as f64 * 100.0 / entries.count() as f64);
-        }
-        let (first, last) = self.completion;
-        let current = leading(&self.buf[..self.len], self.precision);
-        Some((current as f64 - first as f64) * 100.0 / (last as f64 - first as f64))
+    fn entry(&self) -> Option<&[u8]> {
+        // its prefixes and its opcode, the first byte the search changes
+        (self.entries.is_some() && !self.done).then(|| &self.buf[..=self.first])
     }
 
     /// The instruction with its marker byte highlighted, and the completion rate: `00 [c0] 00  | 0.2930%`.
@@ -393,7 +399,7 @@ impl Fuzzer for Tunnel {
         let end = (stop + 2).min(text.len());
         let width = self.buf.len() * 3 - 1;
         let filler = " ".repeat(width.saturating_sub(text.len()) + 2);
-        let rate = Fuzzer::completion(self).unwrap_or_default();
+        let rate = self.completion();
         format!(
             "{}[{}]{}{filler} | {rate:.*}%",
             &text[..stop],
@@ -489,8 +495,8 @@ mod tests {
         assert_eq!(run.send(&incomplete()), Some(vec![0xFF]));
         // no room for one more byte, and nothing after 0xff
         assert_eq!(run.send(&incomplete()), None);
-        // what the worker asks once it is over
-        assert_eq!(run.tunnel.completion(), Some(100.0));
+        // what the log says once it is over
+        assert_eq!(run.tunnel.completion(), 100.0);
         fs::remove_dir_all(run.dir).unwrap();
     }
 
@@ -675,20 +681,20 @@ mod tests {
     fn completion_rate_of_a_single_first_byte() {
         let cfg = config();
         let mut run = run("single-first-byte", Tunnel::for_worker(&cfg, 255, 256).unwrap());
-        assert_eq!(run.tunnel.completion(), Some(0.0));
+        assert_eq!(run.tunnel.completion(), 0.0);
         run.tunnel.buf[1] = 0x80;
         run.tunnel.len = 2;
-        assert_eq!(run.tunnel.completion(), Some(50.0));
+        assert_eq!(run.tunnel.completion(), 50.0);
         run.tunnel.len = 1;
         assert_eq!(run.send(&mtf(1)), None);
-        assert_eq!(run.tunnel.completion(), Some(100.0));
+        assert_eq!(run.tunnel.completion(), 100.0);
         fs::remove_dir_all(run.dir).unwrap();
 
         // started further in its only first byte
         let mut tunnel = Tunnel::new(&[0x10, 0x80], 1, 0x10, &cfg).unwrap();
-        assert_eq!(tunnel.completion(), Some(0.0));
+        assert_eq!(tunnel.completion(), 0.0);
         tunnel.buf[1] = 0xC0;
-        assert_eq!(tunnel.completion(), Some(50.0));
+        assert_eq!(tunnel.completion(), 50.0);
     }
 
     fn entry(entries: &Entries, n: u64) -> Vec<u8> {
@@ -819,7 +825,7 @@ mod tests {
             })
             .collect();
         assert_eq!(sent, expected);
-        assert_eq!(run.tunnel.completion(), Some(100.0));
+        assert_eq!(run.tunnel.completion(), 100.0);
         assert_eq!(run.logged().0, expected);
     }
 
@@ -833,7 +839,7 @@ mod tests {
         assert_eq!(second.send(&mtf(1)), Some(vec![0x02]));
         assert_eq!(first.send(&mtf(1)), Some(vec![0x03]));
         // how far in the list
-        assert_eq!(first.tunnel.completion(), Some(300.0 / 245.0));
+        assert_eq!(first.tunnel.completion(), 300.0 / 245.0);
         fs::remove_dir_all(first.dir).unwrap();
         fs::remove_dir_all(second.dir).unwrap();
 
@@ -848,12 +854,25 @@ mod tests {
             .collect();
         assert_eq!(
             currents,
-            [
-                (Some(vec![0xFE]), Some(0.0)),
-                (Some(vec![0xFF]), Some(50.0)),
-                (None, Some(100.0))
-            ]
+            [(Some(vec![0xFE]), 0.0), (Some(vec![0xFF]), 50.0), (None, 100.0)]
         );
+    }
+
+    /// What the live view shows of a worker: its entry, whatever is searched behind the opcode.
+    #[test]
+    fn entry_being_searched() {
+        let cfg = Config::parse_from(["vmsifter", "--max-prefix-count", "1"]);
+        let mut run = from_entries("entry-shown", &cfg, &Arc::new(AtomicU64::new(246)));
+        assert_eq!(run.tunnel.entry(), Some(&[0x26, 0x01][..]));
+        assert_eq!(run.send(&incomplete()), Some(vec![0x26, 0x01, 0x00]));
+        assert_eq!(run.tunnel.entry(), Some(&[0x26, 0x01][..]));
+        fs::remove_dir_all(run.dir).unwrap();
+
+        // nothing left in the list
+        let over = Tunnel::from_entries(&cfg, Arc::new(AtomicU64::new(2_940))).unwrap();
+        assert_eq!(over.entry(), None);
+        // a fixed split has no entries
+        assert_eq!(Tunnel::for_worker(&cfg, 0, 1).unwrap().entry(), None);
     }
 
     #[test]

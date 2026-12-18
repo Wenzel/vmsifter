@@ -30,8 +30,8 @@ pub trait Fuzzer: Send {
     fn marker(&self) -> Option<usize> {
         None
     }
-    /// Share of the search space covered so far, in percent.
-    fn completion(&self) -> Option<f64> {
+    /// The entry being searched, for the display: `None` when the search space is not a list of them.
+    fn entry(&self) -> Option<&[u8]> {
         None
     }
     /// Where the search is, for the log.

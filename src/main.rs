@@ -9,6 +9,7 @@ use std::{env, fs, thread};
 
 use clap::Parser;
 use vmsifter::config::{Config, FuzzerMode, Ui};
+use vmsifter::fuzzer::tunnel::Entries;
 use vmsifter::{fuzzer, injector, worker};
 
 mod tui;
@@ -66,6 +67,10 @@ fn run(cfg: &Config) -> io::Result<()> {
     }
     // all that the tunnels of the workers share: the number of the next entry to search
     let next_entry = &Arc::new(AtomicU64::new(0));
+    // how many there are, for the live view: no list with a fixed split or another fuzzer
+    let nb_entries = (cfg.fuzzer_mode == FuzzerMode::Tunnel && !cfg.tunnel_fixed_split)
+        .then(|| Entries::new(cfg).map(|entries| entries.count()))
+        .transpose()?;
     // one after the other: Xen forks the parent VM for each of them
     let injectors = slots
         .iter()
@@ -98,7 +103,8 @@ fn run(cfg: &Config) -> io::Result<()> {
             .collect();
         if live {
             // the workers do not depend on it: without a display, they go on
-            if let Err(e) = tui::run(cfg, seed, &slots, &statuses, &STOP, || {
+            let entries = nb_entries.map(|total| (&**next_entry, total));
+            if let Err(e) = tui::run(cfg, seed, &slots, &statuses, entries, &STOP, || {
                 workers.iter().all(|w| w.is_finished())
             }) {
                 eprintln!("No live view: {e}");
