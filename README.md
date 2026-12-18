@@ -149,8 +149,12 @@ line per finished entry: the entry, its executions and its seconds
 (`--max-insn`, CTRL-C, injector gone) ends with a line `Unfinished entry ...`, so the lines of
 a log always add up to the executions of its worker.
 
-The prefixes are not read from the manual: worker 0 finds those of the CPU before the campaign,
-by running instructions, and the other workers wait for it. A prefix is a byte after which the
+The prefixes are not read from the manual: worker 0 finds those of the CPU before its campaign,
+by running instructions. With no prefix asked for, the other workers do not wait for the end of
+it: they search each opcode as soon as worker 0 has told it from a prefix. A worker whose next
+entry needs more waits, says so in its log (`Waiting for the prefix discovery of worker 0`) and
+shows as `waiting` in the live view; if worker 0 ends before the end of its discovery
+(`--max-insn`, injector gone), it fails, and the run with it. A prefix is a byte after which the
 instruction gets exactly one byte longer, for 75% or more of the bytes that follow it. The
 score of each byte goes to `prefix_scores.csv` in the workdir, nothing of this discovery goes
 to the results files, and the log of worker 0 says what was found, and that it is left out of

@@ -128,7 +128,7 @@ Toggle debug output logging: each worker logs every buffer sent and message rece
 
 Option: `--max-insn` — Variable: `VMSIFTER_MAX_INSN`
 
-Stop each worker after that many executions. Those of the discovery of the [prefixes](#prefix) count for worker 0: stopped before its end, the other workers have nothing to run.
+Stop each worker after that many executions. Those of the discovery of the [prefixes](#prefix) count for worker 0: stopped before its end, the workers that wait for it fail, and so does the run.
 
 Default: none, run until the fuzzer is done or the run is interrupted
 
@@ -160,7 +160,7 @@ Default: `0`
 
 Option: `--ui <auto|tui|plain>` — Variable: `VMSIFTER_UI`
 
-What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. For the `TUNNEL` fuzzer it shows one progress bar, entries done out of the total, and the current entry of each worker. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
+What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. For the `TUNNEL` fuzzer it shows one progress bar, entries done out of the total, and the current entry of each worker; while worker 0 finds the [prefixes](#prefix), the total is not known, and a worker with no entry to take yet is `waiting`. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
 
 The logs and the results are the same in both.
 
@@ -198,7 +198,7 @@ List of x86 prefix bytes used by the `TUNNEL` and `CSV` fuzzers, written as a li
 
 Default: none.
 
-- `TUNNEL` fuzzer: worker 0 finds the prefixes of the CPU by running instructions before the campaign, and the other workers wait for it. A prefix is a byte after which the instruction gets exactly one byte longer, for 75% or more of the bytes that follow it. The score of every byte is written to `prefix_scores.csv` in the [workdir](#workdir), and the log of worker 0 says what was found. With the disassembler: the 11 prefixes below in 32-bit, the same and the REX bytes (`0x40`-`0x4f`) in 64-bit. Given, the list is used as it is and there is no discovery. See the [architecture](architecture.md#prefix-discovery-fuzzerprefixesrs).
+- `TUNNEL` fuzzer: worker 0 finds the prefixes of the CPU by running instructions before its campaign. The other workers do not wait for the end of it when no prefix is asked for: they search each opcode as soon as it is told from a prefix. They wait for the entries that have a prefix. A prefix is a byte after which the instruction gets exactly one byte longer, for 75% or more of the bytes that follow it. The score of every byte is written to `prefix_scores.csv` in the [workdir](#workdir), and the log of worker 0 says what was found. With the disassembler: the 11 prefixes below in 32-bit, the same and the REX bytes (`0x40`-`0x4f`) in 64-bit. Given, the list is used as it is and there is no discovery. See the [architecture](architecture.md#prefix-discovery-fuzzerprefixesrs).
 - `CSV` fuzzer, and `TUNNEL` fuzzer with [`tunnel_fixed_split`](#tunnel_fixed_split): the prefixes of the manual.
 
 ```
