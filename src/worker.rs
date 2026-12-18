@@ -111,8 +111,8 @@ pub fn run(
     let mut injector_gone = false;
     let mut fuzz = || -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && cfg.max_insn.is_none_or(|max| stats.nb_insn < max) {
-            if fuzzer.waiting() {
-                writeln!(log, "Waiting for the prefix discovery of worker 0")?;
+            if let Some(what) = fuzzer.waiting() {
+                writeln!(log, "Waiting for {what}")?;
                 log.flush()?;
                 {
                     let mut snapshot = status.lock().unwrap();
@@ -124,15 +124,9 @@ pub fn run(
                     snapshot.general.clone_from(&stats.general);
                 }
                 let waiting = Instant::now();
-                let ended = fuzzer.wait();
+                let ended = fuzzer.wait(stop);
                 waited += waiting.elapsed();
-                if let Err(e) = ended {
-                    // worker 0 ends when the run is stopped, and so does who waits for it: not a failure
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    return Err(e);
-                }
+                ended?;
                 entry = fuzzer.entry().map(<[u8]>::to_vec);
                 entry_begin = Instant::now();
             }
@@ -221,7 +215,7 @@ pub fn run(
         snapshot.end = Some(match &outcome {
             Err(e) => End::Failed(e.to_string()),
             Ok(()) if injector_gone => End::InjectorGone,
-            Ok(()) if fuzzer.current().is_none() && !fuzzer.waiting() => End::Complete,
+            Ok(()) if fuzzer.current().is_none() && fuzzer.waiting().is_none() => End::Complete,
             Ok(()) if cfg.max_insn.is_some_and(|max| stats.nb_insn >= max) => End::MaxInsn,
             Ok(()) => End::Stopped,
         });
@@ -285,9 +279,9 @@ mod tests {
     }
 
     /// Worker 1 of a run whose entries all have a prefix: it has nothing to run before the end
-    /// of the discovery of worker 0. Once it has said that it waits, worker 0 ends, with the
-    /// run stopped first or not: what worker 1 returns, its end and its log.
-    fn waits_for_a_worker_0_that_ends(
+    /// of the discovery of worker 0. Once it has said that it waits, the run is stopped, or
+    /// worker 0 ends: what worker 1 returns, its end and its log.
+    fn waits_for_worker_0(
         test: &str,
         stop: &'static AtomicBool,
         stopped: bool,
@@ -318,8 +312,11 @@ mod tests {
                 "{log}"
             );
             stop.store(stopped, Ordering::Relaxed);
-            drop(first);
-            worker.join().unwrap()
+            // worker 0 does not end when the run is stopped: who waits has seen the flag itself
+            let still_discovering = stopped.then_some(first);
+            let result = worker.join().unwrap();
+            drop(still_discovering);
+            result
         });
         let end = status.lock().unwrap().end.clone();
         let log = fs::read_to_string(dir.join("worker_1.log")).unwrap();
@@ -330,18 +327,18 @@ mod tests {
     #[test]
     fn a_worker_that_waits_says_so_and_fails_when_worker_0_ends_before_the_end_of_its_discovery() {
         static STOP: AtomicBool = AtomicBool::new(false);
-        let (result, end, log) = waits_for_a_worker_0_that_ends("waits-fails", &STOP, false);
+        let (result, end, log) = waits_for_worker_0("waits-fails", &STOP, false);
         let error = result.unwrap_err().to_string();
         assert_eq!(error, "Tunnel: worker 0 ended before the end of its prefix discovery");
         assert_eq!(end, Some(End::Failed(error)));
         assert!(!log.contains("Fuzzing complete."), "{log}");
     }
 
-    /// Worker 0 ends when the run is stopped: that is what ends who waits for it, not a failure.
+    /// A worker that waits sees the stop flag, with worker 0 still on its discovery.
     #[test]
     fn a_worker_that_waits_is_stopped_with_the_run() {
         static STOP: AtomicBool = AtomicBool::new(false);
-        let (result, end, _) = waits_for_a_worker_0_that_ends("waits-stopped", &STOP, true);
+        let (result, end, _) = waits_for_worker_0("waits-stopped", &STOP, true);
         assert_eq!(result.unwrap().nb_insn, 0);
         assert_eq!(end, Some(End::Stopped));
     }

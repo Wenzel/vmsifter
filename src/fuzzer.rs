@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Lines};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::config::{Config, FuzzerMode};
@@ -39,13 +40,14 @@ pub trait Fuzzer: Send {
     fn report(&mut self) -> Option<String> {
         None
     }
-    /// `current` has nothing to run before another worker has found what it depends on.
-    fn waiting(&self) -> bool {
-        false
+    /// `current` has nothing to run before another worker has found what it depends on: what
+    /// it waits for, for the log.
+    fn waiting(&self) -> Option<&'static str> {
+        None
     }
-    /// Block until it has, or until it is known to have nothing left to run. An error when
-    /// the other worker ended first.
-    fn wait(&mut self) -> io::Result<()> {
+    /// Block until it has, until it is known to have nothing left to run, or until `stop` is
+    /// set. An error when the other worker ended first.
+    fn wait(&mut self, _stop: &AtomicBool) -> io::Result<()> {
         Ok(())
     }
     /// Where the search is, for the log.

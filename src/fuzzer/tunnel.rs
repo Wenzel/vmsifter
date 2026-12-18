@@ -14,9 +14,9 @@
 
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use super::prefixes::Discovery;
 use super::Fuzzer;
@@ -27,6 +27,9 @@ use crate::{hex, hex_spaced};
 
 /// Results that look the same before the search skips ahead in the marker byte.
 const SIMILAR_RESULTS: u32 = 0xA;
+
+/// How often a thread that waits for worker 0 reads the stop flag.
+const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// `[start, end]` first bytes shared between `nb_parts` workers: no worker gets
 /// more than one first byte more than another.
@@ -46,19 +49,33 @@ pub fn partition(nb_parts: usize, start: u8, end: u8) -> io::Result<Vec<(u8, u8)
 /// What a run searches, in the order the workers take it: every chain of `min_prefix_count`
 /// to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode.
 /// Shorter chains first, then chains and opcodes in ascending order.
-/// The list is not stored: entry `n` is computed from `n`, and the workers share two counters.
+/// The list is not stored: entry `n` is computed from `n`. The workers share two counters and,
+/// behind a lock taken once per entry, the prefixes and the opcodes.
 pub struct Entries {
     /// What the entries are made of: given, or what worker 0 has found of it so far.
     lists: Mutex<Lists>,
     /// Worker 0 has told one more opcode, has found the prefixes, or is over.
-    told: Condvar,
+    changed: Condvar,
     /// Number of the next entry to take: past the count once each worker has asked for more.
     next: AtomicU64,
     /// Entries searched to their end.
     done: AtomicU64,
 }
 
+/// Where worker 0 is with the prefixes of a list.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Discovered {
+    /// Finding them.
+    #[default]
+    NotYet,
+    /// Given, or found: how many entries the list has.
+    All(u64),
+    /// It ended before, or no list can be made of them: why. Nothing more will be known.
+    Never(String),
+}
+
 /// The prefixes and the opcodes of a run, 256 bytes together, and the entries they make.
+#[derive(Default)]
 struct Lists {
     prefixes: Vec<u8>,
     /// Every byte that is not a prefix. While worker 0 is finding the prefixes: the bytes it
@@ -66,10 +83,9 @@ struct Lists {
     opcodes: Vec<u8>,
     /// Length of the shortest chains.
     min: usize,
-    /// `None` while worker 0 is finding the prefixes.
-    count: Option<u64>,
-    /// Worker 0 ended before it had found them: nothing more will be known.
-    abandoned: bool,
+    state: Discovered,
+    /// What the discovery says of the prefixes it found, for the terminal.
+    report: Option<String>,
 }
 
 impl Lists {
@@ -96,24 +112,24 @@ impl Lists {
             prefixes,
             opcodes,
             min: cfg.min_prefix_count,
-            count: Some(count),
-            abandoned: false,
+            state: Discovered::All(count),
+            report: None,
         })
     }
 
-    /// Whether the list has an entry `n`: `None` when worker 0 has not told enough to know.
-    fn has(&self, n: u64) -> Option<bool> {
-        match self.count {
-            Some(count) => Some(n < count),
+    /// How many entries are known so far, from the first one of the list.
+    fn known(&self) -> u64 {
+        match self.state {
+            Discovered::All(count) => count,
             // with no prefix asked for, the first entries are the opcodes, in the order they are told
-            None if self.min == 0 && n < self.opcodes.len() as u64 => Some(true),
-            None => None,
+            _ if self.min == 0 => self.opcodes.len() as u64,
+            _ => 0,
         }
     }
 
     /// Write entry `n` at the start of `buf`: its prefixes, then its opcode. Returns its length.
     fn write(&self, n: u64, buf: &mut [u8]) -> usize {
-        debug_assert_eq!(self.has(n), Some(true));
+        debug_assert!(n < self.known());
         let (nb_prefixes, nb_opcodes) = (self.prefixes.len() as u64, self.opcodes.len() as u64);
         // the number of its chain among all of them, then among those of its length
         let mut chain = n / nb_opcodes;
@@ -139,7 +155,7 @@ impl Entries {
     pub fn new(cfg: &Config) -> io::Result<Self> {
         Ok(Self {
             lists: Mutex::new(Lists::new(cfg.prefixes().to_vec(), cfg)?),
-            told: Condvar::new(),
+            changed: Condvar::new(),
             next: AtomicU64::new(0),
             done: AtomicU64::new(0),
         })
@@ -155,37 +171,70 @@ impl Entries {
         let mut entries = Self::new(cfg)?;
         if cfg.prefix.is_none() {
             let lists = entries.lists.get_mut().unwrap();
-            lists.prefixes.clear();
-            lists.opcodes.clear();
-            lists.count = None;
+            *lists = Lists {
+                min: lists.min,
+                ..Lists::default()
+            };
         }
         Ok(Some(Arc::new(entries)))
     }
 
     /// How many entries the list has: `None` while worker 0 is finding the prefixes.
     pub fn count(&self) -> Option<u64> {
-        self.lists.lock().unwrap().count
+        match self.lists.lock().unwrap().state {
+            Discovered::All(count) => Some(count),
+            _ => None,
+        }
     }
 
     /// One more byte worker 0 has told from a prefix, in ascending order: with no prefix
     /// asked for, one more entry to take.
-    pub(super) fn opcode(&self, byte: u8) {
+    pub(super) fn add_opcode(&self, byte: u8) {
         self.lists.lock().unwrap().opcodes.push(byte);
-        self.told.notify_all();
+        self.changed.notify_all();
     }
 
-    /// The prefixes worker 0 found: the list is the one they make, for the workers that wait and the others.
-    pub(super) fn found(&self, prefixes: Vec<u8>, cfg: &Config) -> io::Result<()> {
-        *self.lists.lock().unwrap() = Lists::new(prefixes, cfg)?;
-        self.told.notify_all();
-        Ok(())
+    /// The prefixes worker 0 found, and what it says of them: the list is the one they make, for
+    /// the workers that wait and the others. When they make none, the error is for every worker:
+    /// no entry is left to take.
+    pub(super) fn set_prefixes(&self, prefixes: Vec<u8>, report: &str, cfg: &Config) -> io::Result<()> {
+        let (lists, made) = match Lists::new(prefixes, cfg) {
+            Ok(lists) => (
+                Lists {
+                    report: Some(report.to_string()),
+                    ..lists
+                },
+                Ok(()),
+            ),
+            Err(error) => (
+                Lists {
+                    state: Discovered::Never(error.to_string()),
+                    ..Lists::default()
+                },
+                Err(error),
+            ),
+        };
+        *self.lists.lock().unwrap() = lists;
+        self.changed.notify_all();
+        made
     }
 
     /// Worker 0 is over: without the prefixes, nobody will find them, and who waits for more has an error.
     pub(super) fn abandon(&self) {
         let mut lists = self.lists.lock().unwrap();
-        lists.abandoned = lists.count.is_none();
-        self.told.notify_all();
+        if lists.state == Discovered::NotYet {
+            lists.state =
+                Discovered::Never("Tunnel: worker 0 ended before the end of its prefix discovery".to_string());
+        }
+        self.changed.notify_all();
+    }
+
+    /// Block until worker 0 is over with its discovery, or `stop` is set: what it says of the
+    /// prefixes it found, for the terminal. `None` when it found none, or had none to find.
+    pub fn discovered(&self, stop: &AtomicBool) -> Option<String> {
+        self.wait_until(stop, |lists| lists.state != Discovered::NotYet)
+            .report
+            .clone()
     }
 
     /// How many entries were searched to their end: not those being searched, nor those left unfinished.
@@ -198,30 +247,38 @@ impl Entries {
         self.done.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Write entry `n` at the start of `buf`: its length, `None` when the list ends before it.
-    /// Pending while worker 0 has not told enough to know.
-    fn get(&self, n: u64, buf: &mut [u8]) -> Poll<Option<usize>> {
+    /// Write entry `n` at the start of `buf`: its length. Without an entry `n` so far, where
+    /// worker 0 is: with all the prefixes, the list ends before it.
+    fn get(&self, n: u64, buf: &mut [u8]) -> Result<usize, Discovered> {
         let lists = self.lists.lock().unwrap();
-        match lists.has(n) {
-            Some(has) => Poll::Ready(has.then(|| lists.write(n, buf))),
-            None => Poll::Pending,
+        if n < lists.known() {
+            Ok(lists.write(n, buf))
+        } else {
+            Err(lists.state.clone())
         }
     }
 
-    /// Wait until worker 0 has told enough for entry `n`: the only place a worker waits.
+    /// The lists once `enough` holds for them, or `stop` is set: the only place a thread waits
+    /// for worker 0. The stop flag is set by a signal handler, which wakes nobody: it is read
+    /// every `STOP_POLL`.
+    fn wait_until(&self, stop: &AtomicBool, enough: impl Fn(&Lists) -> bool) -> MutexGuard<'_, Lists> {
+        let mut lists = self.lists.lock().unwrap();
+        while !enough(&lists) && !stop.load(Ordering::Relaxed) {
+            lists = self.changed.wait_timeout(lists, STOP_POLL).unwrap().0;
+        }
+        lists
+    }
+
+    /// Wait until worker 0 has told enough for entry `n`, or `stop` is set.
     /// An error when worker 0 ended before that.
-    fn wait(&self, n: u64) -> io::Result<()> {
-        let lists = self
-            .told
-            .wait_while(self.lists.lock().unwrap(), |lists| {
-                lists.has(n).is_none() && !lists.abandoned
-            })
-            .unwrap();
-        match lists.has(n) {
-            Some(_) => Ok(()),
-            None => Err(io::Error::other(
-                "Tunnel: worker 0 ended before the end of its prefix discovery",
-            )),
+    fn wait(&self, n: u64, stop: &AtomicBool) -> io::Result<()> {
+        let lists = self.wait_until(stop, |lists| n < lists.known() || lists.state != Discovered::NotYet);
+        match &lists.state {
+            // worker 0 ends when the run is stopped, and so does who waits for it: not a failure
+            Discovered::Never(why) if n >= lists.known() && !stop.load(Ordering::Relaxed) => {
+                Err(io::Error::other(why.clone()))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -361,8 +418,8 @@ impl Tunnel {
             self.entry_number = entries.next.fetch_add(1, Ordering::Relaxed);
         }
         let entry = entries.get(self.entry_number, &mut self.buf);
-        self.waiting = entry.is_pending();
-        let Poll::Ready(Some(len)) = entry else { return };
+        self.waiting = matches!(entry, Err(Discovered::NotYet | Discovered::Never(_)));
+        let Ok(len) = entry else { return };
         self.done = false;
         self.buf[len..].fill(0);
         self.len = len;
@@ -556,13 +613,13 @@ impl Fuzzer for Tunnel {
         }
     }
 
-    fn waiting(&self) -> bool {
-        self.waiting
+    fn waiting(&self) -> Option<&'static str> {
+        self.waiting.then_some("the prefix discovery of worker 0")
     }
 
-    fn wait(&mut self) -> io::Result<()> {
+    fn wait(&mut self, stop: &AtomicBool) -> io::Result<()> {
         if let (true, Some(entries)) = (self.waiting, &self.entries) {
-            entries.wait(self.entry_number)?;
+            entries.wait(self.entry_number, stop)?;
             self.take_entry();
         }
         Ok(())
@@ -896,7 +953,7 @@ mod tests {
 
     fn entry(entries: &Entries, n: u64) -> Vec<u8> {
         let mut buf = [0; 15];
-        let len = entries.lists.lock().unwrap().write(n, &mut buf);
+        let len = entries.get(n, &mut buf).unwrap();
         buf[..len].to_vec()
     }
 
