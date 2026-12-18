@@ -56,9 +56,10 @@ pub struct Entries {
 impl Entries {
     pub fn new(cfg: &Config) -> io::Result<Self> {
         let mut prefixes = cfg.prefix.0.clone();
+        prefixes.sort_unstable();
         prefixes.dedup();
         let opcodes: Vec<u8> = (0..=0xFF).filter(|byte| !prefixes.contains(byte)).collect();
-        // an entry has to fit in the buffer
+        // no error for more: a chain is followed by its opcode in the buffer, which bounds the fixed split as well
         let max = cfg.max_prefix_count.min(cfg.insn_buf_size as usize - 1);
         let nb_prefixes = prefixes.len() as u64;
         let count = (cfg.min_prefix_count..=max)
@@ -754,6 +755,18 @@ mod tests {
         ] {
             assert_eq!(entry(&entries, n), expected, "entry {n}");
         }
+    }
+
+    /// The list does not depend on how the prefixes were given: unsorted, or one of them twice.
+    #[test]
+    fn entries_sort_their_prefixes() {
+        let mut cfg = Config::parse_from(["vmsifter", "--max-prefix-count", "1"]);
+        cfg.prefix.0 = vec![0x66, 0x26, 0x66];
+        let entries = Entries::new(&cfg).unwrap();
+        // 254 opcodes, alone and behind each of the 2 prefixes
+        assert_eq!(entries.count(), 3 * 254);
+        assert_eq!(entry(&entries, 254), [0x26, 0x00]);
+        assert_eq!(entry(&entries, 2 * 254), [0x66, 0x00]);
     }
 
     #[test]
