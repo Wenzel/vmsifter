@@ -149,10 +149,19 @@ line per finished entry: the entry, its executions and its seconds
 (`--max-insn`, CTRL-C, injector gone) ends with a line `Unfinished entry ...`, so the lines of
 a log always add up to the executions of its worker.
 
-Not done yet: in 64-bit mode the REX bytes `40` to `4f` are not in the prefix list, so each is
-an entry that practically never ends. This waits for the discovery of the prefixes
-([#11](https://github.com/Wenzel/vmsifter/issues/11)); until then, add `0x40` to `0x4f` to
-`--prefix` to leave them out.
+The prefixes are not read from the manual: worker 0 finds those of the CPU before its campaign,
+by running instructions. With no prefix asked for, the other workers do not wait for the end of
+it: they search each opcode as soon as worker 0 has told it from a prefix. A worker whose next
+entry needs more waits, says so in its log (`Waiting for the prefix discovery of worker 0`) and
+shows as `waiting` in the live view; if worker 0 ends before the end of its discovery
+(`--max-insn`, injector gone), it fails, and the run with it. A prefix is a byte after which the
+instruction gets exactly one byte longer, for 75% or more of the bytes that follow it. The
+score of each byte goes to `prefix_scores.csv` in the workdir, nothing of this discovery goes
+to the results files, and the log of worker 0 and the terminal say what was found, and that it is left out of
+the campaign with the default `--max-prefix-count`, 0:
+`Prefix discovery: 11 prefix(es) found (26 2e 36 3e 64 65 66 67 f0 f2 f3), 88216 executions, 0.052 s; left out of the campaign: MAX_PREFIX_COUNT is 0`.
+With the disassembler these are the 11 prefixes of the manual in 32-bit, and the same with the
+REX bytes `40` to `4f` in 64-bit. `--prefix` gives the list instead: there is no discovery.
 
 `--tunnel-fixed-split` runs the former search, the one of the Python version: the first bytes
 are split once between the workers, and the results depend on their number.
@@ -212,7 +221,8 @@ entries, and of a row.
 ## Output
 
 In the workdir: `results_{id}.csv`, `invalid_instructions_{id}.csv` and `worker_{id}.log`
-per worker, plus `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` and `parent_vm.cfg`.
+per worker, plus `config.txt`, `cpuinfo`, `prefix_scores.csv` when the tunnel found the prefixes
+itself, and with the Xen injector `dmidecode` and `parent_vm.cfg`.
 
 ## Adding a fuzzer or an injector
 
@@ -235,9 +245,11 @@ per worker, plus `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` 
   the Python version splits the first bytes once between them. A prefix alone and
   instructions with more prefixes than `--max-prefix-count` are not run.
   `--tunnel-fixed-split` gives the search of the Python version.
-- `x86.prefix_64` has no option, and REX bytes are not prefixes in 64-bit mode: a 64-bit tunnel
-  explores the instructions starting with one, as the Python version did before its update to
-  dynaconf 3.3. Add `0x40` to `0x4f` to `--prefix` to skip them.
+- The tunnel finds the prefixes by running instructions, where the Python version reads them
+  from `x86.prefix`: in 64-bit the REX bytes are among them. `--prefix` has no default, and
+  `x86.prefix_64` no option. The CSV fuzzer and `--tunnel-fixed-split` keep the 11 prefixes of
+  the manual when `--prefix` is not given, without the REX bytes in 64-bit, as the Python
+  version did before its update to dynaconf 3.3.
 - The configuration is dumped to `config.txt`, not `config.yaml`.
 - The random fuzzer is seeded (`--seed`): the seed is logged and stored in `config.txt`.
 - Workers are threads, each with its own socket (`injector_{pcpu}.sock`).

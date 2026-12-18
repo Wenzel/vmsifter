@@ -94,7 +94,9 @@ Default: `0`
 
 Option: `--max-prefix-count` — Variable: `VMSIFTER_MAX_PREFIX_COUNT`
 
-Maximum amount of prefixes an instruction starts with (`TUNNEL` and `CSV` fuzzers). The `TUNNEL` fuzzer does not run instructions with more, nor a prefix alone.
+Maximum amount of prefixes an instruction starts with (`TUNNEL` and `CSV` fuzzers). The `TUNNEL` fuzzer does not run instructions with more, nor a prefix alone. This only applies to its campaign: the discovery of the [prefixes](#prefix) runs instructions with one whatever the value, and with `0` the log of worker 0 and the terminal say that the prefixes found are left out.
+
+The entries are counted on 64 bits: `Tunnel: too many entries, decrease MAX_PREFIX_COUNT` otherwise. With a list of [prefixes](#prefix) given, this is checked before anything runs. With the prefixes of the CPU, their number is not assumed: the error comes at the end of the discovery, once the VM is created, from every worker, and the run fails. With the 27 prefixes the disassembler has in 64-bit, that is from `12`.
 
 Default: `0`
 
@@ -104,13 +106,9 @@ Option: `--tunnel-fixed-split` — Variable: `VMSIFTER_TUNNEL_FIXED_SPLIT`
 
 How the `TUNNEL` fuzzer shares its search between the workers.
 
-By default, the search is a list of entries that all workers take from. An entry is `min_prefix_count` to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode: `01`, `26 01`. The list has shorter prefix chains first, then chains and opcodes in ascending order: 245 entries with the default prefixes and no prefix asked for, 2,940 with up to 1, 32,585 with up to 2. A worker searches every instruction starting with its entry, then takes the next one. The results do not depend on the number of workers: the same rows are logged, in another order and in other files. There can be more jobs than entries.
+By default, the search is a list of entries that all workers take from. An entry is `min_prefix_count` to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode: `01`, `26 01`. The list has shorter prefix chains first, then chains and opcodes in ascending order: 245 entries with 11 [prefixes](#prefix) and no prefix asked for, 2,940 with up to 1, 32,585 with up to 2. A worker searches every instruction starting with its entry, then takes the next one. The results do not depend on the number of workers: the same rows are logged, in another order and in other files. There can be more jobs than entries.
 
-With this option, the former search runs, the one of the Python version: the first bytes are split once between the workers, in ranges of equal width. Most workers finish early, and the results depend on the number of workers, since a search compares each result with the previous one across opcodes. A search behind prefixes (`min_prefix_count` not `0`) then needs one worker. The comparison tests with the Python version use this option.
-
-:::{Note}
-In 64-bit mode the REX bytes (`0x40`-`0x4f`) are not in the prefix list: each is an entry that practically never ends. This is left to the discovery of the prefixes ([#11](https://github.com/Wenzel/vmsifter/issues/11)).
-:::
+With this option, the former search runs, the one of the Python version: the first bytes are split once between the workers, in ranges of equal width. Most workers finish early, and the results depend on the number of workers, since a search compares each result with the previous one across opcodes. A search behind prefixes (`min_prefix_count` not `0`) then needs one worker. Its [prefixes](#prefix) are not discovered. The comparison tests with the Python version use this option.
 
 Default: `false`
 
@@ -132,7 +130,7 @@ Toggle debug output logging: each worker logs every buffer sent and message rece
 
 Option: `--max-insn` — Variable: `VMSIFTER_MAX_INSN`
 
-Stop each worker after that many executions.
+Stop each worker after that many executions. Those of the discovery of the [prefixes](#prefix) count for worker 0: stopped before its end, the workers that wait for it fail, and so does the run.
 
 Default: none, run until the fuzzer is done or the run is interrupted
 
@@ -164,7 +162,7 @@ Default: `0`
 
 Option: `--ui <auto|tui|plain>` — Variable: `VMSIFTER_UI`
 
-What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. For the `TUNNEL` fuzzer it shows one progress bar, entries done out of the total, and the current entry of each worker. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
+What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. For the `TUNNEL` fuzzer it shows one progress bar, entries done out of the total, and the current entry of each worker; while worker 0 finds the [prefixes](#prefix), the total is not known, and a worker with no entry to take yet is `waiting`. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
 
 The logs and the results are the same in both.
 
@@ -200,7 +198,10 @@ Option: `--prefix` — Variable: `VMSIFTER_X86__PREFIX`
 
 List of x86 prefix bytes used by the `TUNNEL` and `CSV` fuzzers, written as a list of decimal or `0x` hexadecimal bytes: `[0xf0, 102]`. The list is sorted.
 
-Default:
+Default: none.
+
+- `TUNNEL` fuzzer: worker 0 finds the prefixes of the CPU by running instructions before its campaign. The other workers do not wait for the end of it when no prefix is asked for: they search each opcode as soon as it is told from a prefix. They wait for the entries that have a prefix. A prefix is a byte after which the instruction gets exactly one byte longer, for 75% or more of the bytes that follow it. The score of every byte is written to `prefix_scores.csv` in the [workdir](#workdir), and the log of worker 0 says what was found. With the disassembler: the 11 prefixes below in 32-bit, the same and the REX bytes (`0x40`-`0x4f`) in 64-bit. Given, the list is used as it is and there is no discovery. See the [architecture](architecture.md#prefix-discovery-fuzzerprefixesrs).
+- `CSV` fuzzer, and `TUNNEL` fuzzer with [`tunnel_fixed_split`](#tunnel_fixed_split): the prefixes of the manual.
 
 ```
 [
@@ -218,10 +219,10 @@ Default:
 ]
 ```
 
-The REX prefixes (`0x40`-`0x4f`) are not in the list, whatever the execution mode: a 64-bit tunnel run explores the instructions that start with one. There is no `x86.prefix_64` setting.
+The REX prefixes (`0x40`-`0x4f`) are not in that list, whatever the execution mode. There is no `x86.prefix_64` setting.
 
 :::{note}
-The last Python version (with `dynaconf` 3.3) did add `x86.prefix_64` to the list in 64-bit mode, and so skipped REX instructions with the default `max_prefix_count = 0`. Earlier ones ignored that setting by mistake, which is the behaviour kept here. To skip REX instructions, add `0x40` to `0x4f` to `--prefix`.
+The last Python version (with `dynaconf` 3.3) did add `x86.prefix_64` to the list in 64-bit mode. Earlier ones ignored that setting by mistake, which is the behaviour kept here for the `CSV` fuzzer and `tunnel_fixed_split`.
 :::
 
 #### `exec_mode`

@@ -4,7 +4,9 @@
 //! The tunnel algorithm: a systematic search of the instruction space.
 //!
 //! The workers take the entries of one list, each entry a search of its own: the rows of a
-//! run do not depend on the number of workers.
+//! run do not depend on the number of workers. With no list of prefixes given, worker 0
+//! finds those of the CPU first (`prefixes::Discovery`). The others take each opcode as soon
+//! as it has told it from a prefix, and wait for it when their next entry needs more.
 //!
 //! With a fixed split (`--tunnel-fixed-split`), a port of vmsifter/fuzzer/tunnel.py, kept
 //! decision for decision: given the same results, it sends the same instructions and logs
@@ -12,9 +14,11 @@
 
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
+use super::prefixes::Discovery;
 use super::Fuzzer;
 use crate::config::{Config, FuzzerMode};
 use crate::output::CsvOutput;
@@ -23,6 +27,9 @@ use crate::{hex, hex_spaced};
 
 /// Results that look the same before the search skips ahead in the marker byte.
 const SIMILAR_RESULTS: u32 = 0xA;
+
+/// How often a thread that waits for worker 0 reads the stop flag.
+const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// `[start, end]` first bytes shared between `nb_parts` workers: no worker gets
 /// more than one first byte more than another.
@@ -42,23 +49,47 @@ pub fn partition(nb_parts: usize, start: u8, end: u8) -> io::Result<Vec<(u8, u8)
 /// What a run searches, in the order the workers take it: every chain of `min_prefix_count`
 /// to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode.
 /// Shorter chains first, then chains and opcodes in ascending order.
-/// The list is not stored: entry `n` is computed from `n`, and the workers share two counters.
+/// The list is not stored: entry `n` is computed from `n`. The workers share two counters and,
+/// behind a lock taken once per entry, the prefixes and the opcodes.
 pub struct Entries {
-    prefixes: Vec<u8>,
-    /// Every byte that is not a prefix.
-    opcodes: Vec<u8>,
-    /// Length of the shortest chains.
-    min: usize,
-    count: u64,
-    /// Number of the next entry to take: past `count` once each worker has asked for more.
+    /// What the entries are made of: given, or what worker 0 has found of it so far.
+    lists: Mutex<Lists>,
+    /// Worker 0 has told one more opcode, has found the prefixes, or is over.
+    changed: Condvar,
+    /// Number of the next entry to take: past the count once each worker has asked for more.
     next: AtomicU64,
     /// Entries searched to their end.
     done: AtomicU64,
 }
 
-impl Entries {
-    pub fn new(cfg: &Config) -> io::Result<Self> {
-        let mut prefixes = cfg.prefix.0.clone();
+/// Where worker 0 is with the prefixes of a list.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Discovered {
+    /// Finding them.
+    #[default]
+    NotYet,
+    /// Given, or found: how many entries the list has.
+    All(u64),
+    /// It ended before, or no list can be made of them: why. Nothing more will be known.
+    Never(String),
+}
+
+/// The prefixes and the opcodes of a run, 256 bytes together, and the entries they make.
+#[derive(Default)]
+struct Lists {
+    prefixes: Vec<u8>,
+    /// Every byte that is not a prefix. While worker 0 is finding the prefixes: the bytes it
+    /// has told from one so far, in ascending order.
+    opcodes: Vec<u8>,
+    /// Length of the shortest chains.
+    min: usize,
+    state: Discovered,
+    /// What the discovery says of the prefixes it found, for the terminal.
+    report: Option<String>,
+}
+
+impl Lists {
+    fn new(mut prefixes: Vec<u8>, cfg: &Config) -> io::Result<Self> {
         prefixes.sort_unstable();
         prefixes.dedup();
         let opcodes: Vec<u8> = (0..=0xFF).filter(|byte| !prefixes.contains(byte)).collect();
@@ -81,43 +112,24 @@ impl Entries {
             prefixes,
             opcodes,
             min: cfg.min_prefix_count,
-            count,
-            next: AtomicU64::new(0),
-            done: AtomicU64::new(0),
+            state: Discovered::All(count),
+            report: None,
         })
     }
 
-    /// The list the tunnels of a run take from: `None` with a fixed split, or another fuzzer.
-    pub fn shared(cfg: &Config) -> io::Result<Option<Arc<Self>>> {
-        (cfg.fuzzer_mode == FuzzerMode::Tunnel && !cfg.tunnel_fixed_split)
-            .then(|| Self::new(cfg).map(Arc::new))
-            .transpose()
-    }
-
-    pub fn count(&self) -> u64 {
-        self.count
-    }
-
-    /// How many entries were searched to their end: not those being searched, nor those left unfinished.
-    pub fn done(&self) -> u64 {
-        self.done.load(Ordering::Relaxed)
-    }
-
-    /// An entry taken was searched to its end.
-    pub fn finish(&self) {
-        self.done.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Take the next entry and write it at the start of `buf`: its number and its length,
-    /// `None` when the list is over.
-    fn take(&self, buf: &mut [u8]) -> Option<(u64, usize)> {
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        (n < self.count).then(|| (n, self.write(n, buf)))
+    /// How many entries are known so far, from the first one of the list.
+    fn known(&self) -> u64 {
+        match self.state {
+            Discovered::All(count) => count,
+            // with no prefix asked for, the first entries are the opcodes, in the order they are told
+            _ if self.min == 0 => self.opcodes.len() as u64,
+            _ => 0,
+        }
     }
 
     /// Write entry `n` at the start of `buf`: its prefixes, then its opcode. Returns its length.
     fn write(&self, n: u64, buf: &mut [u8]) -> usize {
-        debug_assert!(n < self.count);
+        debug_assert!(n < self.known());
         let (nb_prefixes, nb_opcodes) = (self.prefixes.len() as u64, self.opcodes.len() as u64);
         // the number of its chain among all of them, then among those of its length
         let mut chain = n / nb_opcodes;
@@ -135,6 +147,139 @@ impl Entries {
         }
         buf[len] = self.opcodes[(n % nb_opcodes) as usize];
         len + 1
+    }
+}
+
+impl Entries {
+    /// The list of the prefixes of `cfg`: those given, or those of the manual.
+    pub fn new(cfg: &Config) -> io::Result<Self> {
+        Ok(Self {
+            lists: Mutex::new(Lists::new(cfg.prefixes().to_vec(), cfg)?),
+            changed: Condvar::new(),
+            next: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+        })
+    }
+
+    /// The list the tunnels of a run take from: `None` with a fixed split, or another fuzzer.
+    pub fn shared(cfg: &Config) -> io::Result<Option<Arc<Self>>> {
+        if cfg.fuzzer_mode != FuzzerMode::Tunnel || cfg.tunnel_fixed_split {
+            return Ok(None);
+        }
+        // With no list given, the one of the manual is only what the settings are checked
+        // with, before a VM is created for nothing: worker 0 finds the prefixes of the CPU.
+        let mut entries = Self::new(cfg)?;
+        if cfg.prefix.is_none() {
+            let lists = entries.lists.get_mut().unwrap();
+            *lists = Lists {
+                min: lists.min,
+                ..Lists::default()
+            };
+        }
+        Ok(Some(Arc::new(entries)))
+    }
+
+    /// How many entries the list has: `None` while worker 0 is finding the prefixes.
+    pub fn count(&self) -> Option<u64> {
+        match self.lists.lock().unwrap().state {
+            Discovered::All(count) => Some(count),
+            _ => None,
+        }
+    }
+
+    /// One more byte worker 0 has told from a prefix, in ascending order: with no prefix
+    /// asked for, one more entry to take.
+    pub(super) fn add_opcode(&self, byte: u8) {
+        self.lists.lock().unwrap().opcodes.push(byte);
+        self.changed.notify_all();
+    }
+
+    /// The prefixes worker 0 found, and what it says of them: the list is the one they make, for
+    /// the workers that wait and the others. When they make none, the error is for every worker:
+    /// no entry is left to take.
+    pub(super) fn set_prefixes(&self, prefixes: Vec<u8>, report: &str, cfg: &Config) -> io::Result<()> {
+        let (lists, made) = match Lists::new(prefixes, cfg) {
+            Ok(lists) => (
+                Lists {
+                    report: Some(report.to_string()),
+                    ..lists
+                },
+                Ok(()),
+            ),
+            Err(error) => (
+                Lists {
+                    state: Discovered::Never(error.to_string()),
+                    ..Lists::default()
+                },
+                Err(error),
+            ),
+        };
+        *self.lists.lock().unwrap() = lists;
+        self.changed.notify_all();
+        made
+    }
+
+    /// Worker 0 is over: without the prefixes, nobody will find them, and who waits for more has an error.
+    pub(super) fn abandon(&self) {
+        let mut lists = self.lists.lock().unwrap();
+        if lists.state == Discovered::NotYet {
+            lists.state =
+                Discovered::Never("Tunnel: worker 0 ended before the end of its prefix discovery".to_string());
+        }
+        self.changed.notify_all();
+    }
+
+    /// Block until worker 0 is over with its discovery, or `stop` is set: what it says of the
+    /// prefixes it found, for the terminal. `None` when it found none, or had none to find.
+    pub fn discovered(&self, stop: &AtomicBool) -> Option<String> {
+        self.wait_until(stop, |lists| lists.state != Discovered::NotYet)
+            .report
+            .clone()
+    }
+
+    /// How many entries were searched to their end: not those being searched, nor those left unfinished.
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    /// An entry taken was searched to its end.
+    pub fn finish(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Write entry `n` at the start of `buf`: its length. Without an entry `n` so far, where
+    /// worker 0 is: with all the prefixes, the list ends before it.
+    fn get(&self, n: u64, buf: &mut [u8]) -> Result<usize, Discovered> {
+        let lists = self.lists.lock().unwrap();
+        if n < lists.known() {
+            Ok(lists.write(n, buf))
+        } else {
+            Err(lists.state.clone())
+        }
+    }
+
+    /// The lists once `enough` holds for them, or `stop` is set: the only place a thread waits
+    /// for worker 0. The stop flag is set by a signal handler, which wakes nobody: it is read
+    /// every `STOP_POLL`.
+    fn wait_until(&self, stop: &AtomicBool, enough: impl Fn(&Lists) -> bool) -> MutexGuard<'_, Lists> {
+        let mut lists = self.lists.lock().unwrap();
+        while !enough(&lists) && !stop.load(Ordering::Relaxed) {
+            lists = self.changed.wait_timeout(lists, STOP_POLL).unwrap().0;
+        }
+        lists
+    }
+
+    /// Wait until worker 0 has told enough for entry `n`, or `stop` is set.
+    /// An error when worker 0 ended before that.
+    fn wait(&self, n: u64, stop: &AtomicBool) -> io::Result<()> {
+        let lists = self.wait_until(stop, |lists| n < lists.known() || lists.state != Discovered::NotYet);
+        match &lists.state {
+            // worker 0 ends when the run is stopped, and so does who waits for it: not a failure
+            Discovered::Never(why) if n >= lists.known() && !stop.load(Ordering::Relaxed) => {
+                Err(io::Error::other(why.clone()))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -168,6 +313,12 @@ pub struct Tunnel {
     entries: Option<Arc<Entries>>,
     /// Number in the list of the entry being searched.
     entry_number: u64,
+    /// That number is taken, and worker 0 has not told enough to know its entry.
+    waiting: bool,
+    /// What worker 0 runs before it takes entries when no list of prefixes was given.
+    discovery: Option<Discovery>,
+    /// What the discovery found, until the log has it.
+    report: Option<String>,
 }
 
 impl Tunnel {
@@ -186,12 +337,15 @@ impl Tunnel {
             kind: None,
             last_complete: None,
             done: true,
-            mode_prefix: cfg.prefix.0.clone(),
+            mode_prefix: cfg.prefixes().to_vec(),
             prefix_range: cfg.min_prefix_count..=cfg.max_prefix_count,
             precision: cfg.completion_rate_precision as usize,
             completion: (0, 0),
             entries: None,
             entry_number: 0,
+            waiting: false,
+            discovery: None,
+            report: None,
         }
     }
 
@@ -232,12 +386,17 @@ impl Tunnel {
     }
 
     /// Search the entries of the list one after the other, each time the next one no worker has taken.
-    pub fn from_entries(cfg: &Config, entries: Arc<Entries>) -> Self {
+    /// When the list waits for its prefixes, worker 0 finds them first.
+    pub fn from_entries(cfg: &Config, entries: Arc<Entries>, worker: usize) -> Self {
+        let discovery = (worker == 0 && entries.count().is_none()).then(|| Discovery::new(cfg, Arc::clone(&entries)));
         let mut tunnel = Self {
             entries: Some(entries),
+            discovery,
             ..Self::idle(cfg)
         };
-        tunnel.take_entry();
+        if tunnel.discovery.is_none() {
+            tunnel.take_entry();
+        }
         tunnel
     }
 
@@ -249,17 +408,20 @@ impl Tunnel {
         self.take_entry();
     }
 
-    /// Start on the next entry of the list, with no previous result. Done without a list, or
-    /// at the end of it.
+    /// Start on an entry of the list, with no previous result: the next one, or the one the
+    /// worker has waited for. Nothing to run without a list, at the end of it, and while
+    /// worker 0 has not told enough to know the entry.
     fn take_entry(&mut self) {
-        let taken = self.entries.as_ref().and_then(|entries| entries.take(&mut self.buf));
-        let Some((n, len)) = taken else {
-            self.done = true;
-            return;
-        };
+        self.done = true;
+        let Some(entries) = &self.entries else { return };
+        if !self.waiting {
+            self.entry_number = entries.next.fetch_add(1, Ordering::Relaxed);
+        }
+        let entry = entries.get(self.entry_number, &mut self.buf);
+        self.waiting = matches!(entry, Err(Discovered::NotYet | Discovered::Never(_)));
+        let Ok(len) = entry else { return };
         self.done = false;
         self.buf[len..].fill(0);
-        self.entry_number = n;
         self.len = len;
         self.marker = len - 1;
         self.root = len - 1;
@@ -276,8 +438,7 @@ impl Tunnel {
         let mut start = vec![0; cfg.insn_buf_size as usize];
         if cfg.min_prefix_count != 0 {
             let prefix = *cfg
-                .prefix
-                .0
+                .prefixes()
                 .first()
                 .ok_or_else(|| io::Error::other("Tunnel: prefixes asked for, none in the list"))?;
             start.iter_mut().take(cfg.min_prefix_count).for_each(|b| *b = prefix);
@@ -347,6 +508,10 @@ impl Tunnel {
                 continue;
             }
             self.buf[self.marker] += 1;
+            // an entry has its prefixes, and the search does not go back to them
+            if self.entries.is_some() {
+                return true;
+            }
             let prefix_count = self.buf[..self.marker]
                 .iter()
                 .take_while(|b| self.mode_prefix.contains(b))
@@ -357,18 +522,20 @@ impl Tunnel {
         }
     }
 
-    /// Share of the search space covered so far, in percent.
-    fn completion(&self) -> f64 {
+    /// Share of the search space covered so far, in percent: `None` while worker 0 is finding
+    /// the prefixes, the list has no end yet.
+    fn completion(&self) -> Option<f64> {
         if self.done {
-            return 100.0;
+            return Some(100.0);
         }
         if let Some(entries) = &self.entries {
             // the entries before this one, out of the whole list
-            return self.entry_number as f64 * 100.0 / entries.count() as f64;
+            let count = entries.count()?;
+            return Some(self.entry_number as f64 * 100.0 / count as f64);
         }
         let (first, last) = self.completion;
         let current = leading(&self.buf[..self.len], self.precision);
-        (current as f64 - first as f64) * 100.0 / (last as f64 - first as f64)
+        Some((current as f64 - first as f64) * 100.0 / (last as f64 - first as f64))
     }
 }
 
@@ -379,10 +546,22 @@ fn leading(bytes: &[u8], precision: usize) -> u64 {
 
 impl Fuzzer for Tunnel {
     fn current(&self) -> Option<&[u8]> {
-        (!self.done).then_some(&self.buf[..self.len])
+        match &self.discovery {
+            Some(discovery) => Some(discovery.current()),
+            None => (!self.done).then_some(&self.buf[..self.len]),
+        }
     }
 
     fn feedback(&mut self, res: &ExecResult, out: &mut CsvOutput) -> io::Result<()> {
+        if let Some(discovery) = &mut self.discovery {
+            self.report = discovery.feedback(res)?;
+            if self.report.is_some() {
+                // the list has its prefixes: the campaign starts
+                self.discovery = None;
+                self.take_entry();
+            }
+            return Ok(());
+        }
         if res.is_interrupted() {
             return Ok(());
         }
@@ -425,9 +604,25 @@ impl Fuzzer for Tunnel {
 
     fn range_str(&self) -> String {
         match &self.entries {
-            Some(entries) => format!("{} entries", entries.count()),
+            Some(_) if self.discovery.is_some() => "prefix discovery, then the entries".to_string(),
+            Some(entries) => match entries.count() {
+                Some(count) => format!("{count} entries"),
+                None => "entries, while worker 0 finds the prefixes".to_string(),
+            },
             None => format!("[0x{}-0x{:02x}]", hex(&self.buf[..self.len]), self.last_root),
         }
+    }
+
+    fn waiting(&self) -> Option<&'static str> {
+        self.waiting.then_some("the prefix discovery of worker 0")
+    }
+
+    fn wait(&mut self, stop: &AtomicBool) -> io::Result<()> {
+        if let (true, Some(entries)) = (self.waiting, &self.entries) {
+            entries.wait(self.entry_number, stop)?;
+            self.take_entry();
+        }
+        Ok(())
     }
 
     fn marker(&self) -> Option<usize> {
@@ -439,21 +634,30 @@ impl Fuzzer for Tunnel {
         (self.entries.is_some() && !self.done).then(|| &self.buf[..=self.root])
     }
 
+    fn report(&mut self) -> Option<String> {
+        self.report.take()
+    }
+
     /// The instruction with its marker byte highlighted, and the completion rate: `00 [c0] 00  | 0.2930%`.
     fn progress(&self) -> String {
+        if let Some(discovery) = &self.discovery {
+            return format!("{:<44} | prefix discovery", hex_spaced(discovery.current()));
+        }
         let text = hex_spaced(&self.buf[..self.len]);
         // during a backwards search the marker can be after the end of the instruction
         let stop = (self.marker * 3).min(text.len());
         let end = (stop + 2).min(text.len());
         let width = self.buf.len() * 3 - 1;
         let filler = " ".repeat(width.saturating_sub(text.len()) + 2);
-        let rate = self.completion();
+        let rate = match self.completion() {
+            Some(rate) => format!("{rate:.*}", self.precision),
+            None => "?".to_string(),
+        };
         format!(
-            "{}[{}]{}{filler} | {rate:.*}%",
+            "{}[{}]{}{filler} | {rate}%",
             &text[..stop],
             &text[stop..end],
-            &text[end..],
-            self.precision
+            &text[end..]
         )
     }
 }
@@ -468,6 +672,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+    use crate::config::PrefixList;
     use crate::result::{EXIT_MTF, INTR_TYPE_HW_EXC, INTR_VALID, VECTOR_INVALID_OPCODE};
 
     struct Run {
@@ -545,7 +750,7 @@ mod tests {
         // no room for one more byte, and nothing after 0xff
         assert_eq!(run.send(&incomplete()), None);
         // what the log says once it is over
-        assert_eq!(run.tunnel.completion(), 100.0);
+        assert_eq!(run.tunnel.completion(), Some(100.0));
         fs::remove_dir_all(run.dir).unwrap();
     }
 
@@ -651,7 +856,7 @@ mod tests {
                 "--max-prefix-count",
                 "5",
             ]);
-            let prefixes = cfg.prefix.0.clone();
+            let prefixes = cfg.prefixes();
             let mut run = run(&format!("prefix-{mode}"), Tunnel::for_worker(&cfg, 0, 1).unwrap());
             // 15 bytes starting with the first prefix
             let mut next = run.tunnel.current().map(<[u8]>::to_vec);
@@ -730,25 +935,25 @@ mod tests {
     fn completion_rate_of_a_single_first_byte() {
         let cfg = config();
         let mut run = run("single-first-byte", Tunnel::for_worker(&cfg, 255, 256).unwrap());
-        assert_eq!(run.tunnel.completion(), 0.0);
+        assert_eq!(run.tunnel.completion(), Some(0.0));
         run.tunnel.buf[1] = 0x80;
         run.tunnel.len = 2;
-        assert_eq!(run.tunnel.completion(), 50.0);
+        assert_eq!(run.tunnel.completion(), Some(50.0));
         run.tunnel.len = 1;
         assert_eq!(run.send(&mtf(1)), None);
-        assert_eq!(run.tunnel.completion(), 100.0);
+        assert_eq!(run.tunnel.completion(), Some(100.0));
         fs::remove_dir_all(run.dir).unwrap();
 
         // started further in its only first byte
         let mut tunnel = Tunnel::new(&[0x10, 0x80], 1, 0x10, &cfg).unwrap();
-        assert_eq!(tunnel.completion(), 0.0);
+        assert_eq!(tunnel.completion(), Some(0.0));
         tunnel.buf[1] = 0xC0;
-        assert_eq!(tunnel.completion(), 50.0);
+        assert_eq!(tunnel.completion(), Some(50.0));
     }
 
     fn entry(entries: &Entries, n: u64) -> Vec<u8> {
         let mut buf = [0; 15];
-        let len = entries.write(n, &mut buf);
+        let len = entries.get(n, &mut buf).unwrap();
         buf[..len].to_vec()
     }
 
@@ -756,11 +961,11 @@ mod tests {
     #[test]
     fn entries_are_computed_from_their_number() {
         // no prefix unless asked for
-        assert_eq!(Entries::new(&config()).unwrap().count(), 245);
+        assert_eq!(Entries::new(&config()).unwrap().count(), Some(245));
         let up_to = |max: &str| Entries::new(&Config::parse_from(["vmsifter", "--max-prefix-count", max])).unwrap();
-        assert_eq!(up_to("1").count(), 2_940);
+        assert_eq!(up_to("1").count(), Some(2_940));
         let entries = up_to("2");
-        assert_eq!(entries.count(), 32_585);
+        assert_eq!(entries.count(), Some(32_585));
         for (n, expected) in [
             (0, &[0x00][..]),
             (0x25, &[0x25]),
@@ -783,10 +988,10 @@ mod tests {
     #[test]
     fn entries_sort_their_prefixes() {
         let mut cfg = Config::parse_from(["vmsifter", "--max-prefix-count", "1"]);
-        cfg.prefix.0 = vec![0x66, 0x26, 0x66];
+        cfg.prefix = Some(PrefixList(vec![0x66, 0x26, 0x66]));
         let entries = Entries::new(&cfg).unwrap();
         // 254 opcodes, alone and behind each of the 2 prefixes
-        assert_eq!(entries.count(), 3 * 254);
+        assert_eq!(entries.count(), Some(3 * 254));
         assert_eq!(entry(&entries, 254), [0x26, 0x00]);
         assert_eq!(entry(&entries, 2 * 254), [0x66, 0x00]);
     }
@@ -808,11 +1013,11 @@ mod tests {
             let cfg = Config::parse_from([&["vmsifter"], args].concat());
             let entries = Entries::new(&cfg).unwrap();
             let mut previous = (0, vec![]);
-            for n in 0..entries.count() {
+            for n in 0..entries.count().unwrap() {
                 let entry = entry(&entries, n);
                 let (opcode, chain) = entry.split_last().unwrap();
                 assert!(
-                    !cfg.prefix.0.contains(opcode) && chain.iter().all(|byte| cfg.prefix.0.contains(byte)),
+                    !cfg.prefixes().contains(opcode) && chain.iter().all(|byte| cfg.prefixes().contains(byte)),
                     "{entry:x?}"
                 );
                 assert!(
@@ -850,7 +1055,7 @@ mod tests {
     }
 
     fn from_entries(test: &str, cfg: &Config, entries: &Arc<Entries>) -> Run {
-        run(test, Tunnel::from_entries(cfg, Arc::clone(entries)))
+        run(test, Tunnel::from_entries(cfg, Arc::clone(entries), 0))
     }
 
     /// Each entry is searched as the first one is: nothing is kept of the results of the previous one.
@@ -884,7 +1089,7 @@ mod tests {
             // complete, and the CPU does not say how long it is
             next = run.send(&mtf(0));
         }
-        let prefixes = &cfg.prefix.0;
+        let prefixes = cfg.prefixes();
         let expected: Vec<String> = prefixes
             .iter()
             .flat_map(|prefix| {
@@ -894,8 +1099,8 @@ mod tests {
             })
             .collect();
         assert_eq!(sent, expected);
-        assert_eq!(run.tunnel.completion(), 100.0);
-        assert_eq!(entries.done(), entries.count());
+        assert_eq!(run.tunnel.completion(), Some(100.0));
+        assert_eq!(Some(entries.done()), entries.count());
         assert_eq!(run.logged().0, expected);
     }
 
@@ -913,7 +1118,7 @@ mod tests {
         assert_eq!(first.send(&mtf(1)), Some(vec![0x03]));
         assert_eq!(entries.done(), 2);
         // how far in the list
-        assert_eq!(first.tunnel.completion(), 300.0 / 245.0);
+        assert_eq!(first.tunnel.completion(), Some(300.0 / 245.0));
         fs::remove_dir_all(first.dir).unwrap();
         fs::remove_dir_all(second.dir).unwrap();
 
@@ -923,13 +1128,17 @@ mod tests {
         let entries = list(&cfg, 0);
         let currents: Vec<_> = (0..3)
             .map(|_| {
-                let tunnel = Tunnel::from_entries(&cfg, Arc::clone(&entries));
+                let tunnel = Tunnel::from_entries(&cfg, Arc::clone(&entries), 0);
                 (tunnel.current().map(<[u8]>::to_vec), tunnel.completion())
             })
             .collect();
         assert_eq!(
             currents,
-            [(Some(vec![0xFE]), 0.0), (Some(vec![0xFF]), 50.0), (None, 100.0)]
+            [
+                (Some(vec![0xFE]), Some(0.0)),
+                (Some(vec![0xFF]), Some(50.0)),
+                (None, Some(100.0))
+            ]
         );
         // asking past the end of the list finishes no entry
         assert_eq!(entries.done(), 0);
@@ -946,7 +1155,7 @@ mod tests {
         fs::remove_dir_all(run.dir).unwrap();
 
         // nothing left in the list
-        let over = Tunnel::from_entries(&cfg, list(&cfg, 2_940));
+        let over = Tunnel::from_entries(&cfg, list(&cfg, 2_940), 0);
         assert_eq!(over.entry(), None);
         // a fixed split has no entries
         assert_eq!(Tunnel::for_worker(&cfg, 0, 1).unwrap().entry(), None);

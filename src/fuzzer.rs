@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Lines};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::config::{Config, FuzzerMode};
@@ -13,6 +14,7 @@ use crate::result::ExecResult;
 
 #[cfg(feature = "drizzler")]
 pub mod drizzler;
+pub mod prefixes;
 pub mod tunnel;
 
 /// An instruction generator driven by the result of the previous execution.
@@ -34,6 +36,20 @@ pub trait Fuzzer: Send {
     fn entry(&self) -> Option<&[u8]> {
         None
     }
+    /// A line for the log, given once: what the fuzzer found besides its results.
+    fn report(&mut self) -> Option<String> {
+        None
+    }
+    /// `current` has nothing to run before another worker has found what it depends on: what
+    /// it waits for, for the log.
+    fn waiting(&self) -> Option<&'static str> {
+        None
+    }
+    /// Block until it has, until it is known to have nothing left to run, or until `stop` is
+    /// set. An error when the other worker ended first.
+    fn wait(&mut self, _stop: &AtomicBool) -> io::Result<()> {
+        Ok(())
+    }
     /// Where the search is, for the log.
     fn progress(&self) -> String {
         // the bytes, padded to the 15 of the longest x86 instruction
@@ -52,7 +68,7 @@ pub fn new(
 ) -> io::Result<Box<dyn Fuzzer>> {
     Ok(match cfg.fuzzer_mode {
         FuzzerMode::Tunnel => match entries {
-            Some(entries) => Box::new(tunnel::Tunnel::from_entries(cfg, Arc::clone(entries))),
+            Some(entries) => Box::new(tunnel::Tunnel::from_entries(cfg, Arc::clone(entries), worker)),
             None => Box::new(tunnel::Tunnel::for_worker(cfg, worker, nb_workers)?),
         },
         FuzzerMode::Random => Box::new(Random::new(seed, worker, cfg.insn_buf_size)),
@@ -191,7 +207,7 @@ impl Csv {
         if cfg.min_prefix_count != 0 && cfg.min_prefix_count > cfg.max_prefix_count {
             return Err(io::Error::other("MIN_PREFIX_COUNT is greater than MAX_PREFIX_COUNT"));
         }
-        if cfg.min_prefix_count != 0 && cfg.prefix.0.is_empty() {
+        if cfg.min_prefix_count != 0 && cfg.prefixes().is_empty() {
             return Err(io::Error::other("CSV: prefixes asked for, none in the list"));
         }
         let mut lines = BufReader::new(File::open(path).map_err(named)?).lines();
@@ -219,7 +235,7 @@ impl Csv {
             extra_byte: cfg.extra_byte,
             // as in Python, no prefix at all unless at least one is asked for
             sequences: (cfg.min_prefix_count != 0).then(|| PrefixSequences {
-                prefixes: cfg.prefix.0.clone(),
+                prefixes: cfg.prefixes().to_vec(),
                 min: cfg.min_prefix_count,
                 max: cfg.max_prefix_count,
                 current: vec![],
