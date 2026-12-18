@@ -15,7 +15,7 @@ VMSifter uses a two-tier architecture: a **Rust crate** (`src/`) for orchestrati
 3. Creates the injector backend (`injector::backend()`); with Xen, this reads the CPU topology. The parent VM is created with the first injector, once the fuzzers have been checked
 4. Asks the backend for the slots workers can run on (`Backend::slots()`): with Xen, the available physical CPUs (PCPUs), one per core of the configured type (`core_type`), excluding the cores Dom0 runs on
 5. Creates one injector per slot (`Backend::injector()`), one after the other
-6. Spawns one worker thread per injector, each creating its own fuzzer (`fuzzer::new(cfg, seed, id, nb_workers, next_entry)`), which takes its share of the search space. `next_entry` is a counter the tunnel fuzzers of a run share
+6. Spawns one worker thread per injector, each creating its own fuzzer (`fuzzer::new(cfg, seed, id, nb_workers, entries)`), which takes its share of the search space. `entries` is the list the tunnel fuzzers of a run share (`tunnel::Entries::shared()`)
 7. On completion: prints the statistics of each worker. The injectors are dropped with their worker thread, the backend after them: forks, then the parent VM, are destroyed on every path out, CTRL-C and errors included
 
 The `CSV` fuzzer always runs with one worker: a file is replayed once, in order.
@@ -104,7 +104,7 @@ The search is shared between the workers as a list of **entries** (`tunnel::Entr
   max 2:    ... | 26 26 00 ...                                  32,585 entries
   ```
 
-- **No stored list**: entry `n` is computed from `n`, the opcodes and the prefixes. The workers share a counter (an `AtomicU64` created by `main`) and nothing else
+- **No stored list**: entry `n` is computed from `n`, the opcodes and the prefixes. The workers share one `tunnel::Entries` (an `Arc` created by `main`), that is the number of the next entry to take and the count of the entries searched to their end, and nothing else
 - **Worker**: its fuzzer takes the next number, searches that entry to its end, takes the next one, and is done when the list is. The worker keeps its injector and its CSV files for the whole run. More workers than entries is fine: those with nothing to take are done at once
 - **One search per entry**: the search starts on the entry with no previous result (no similar results counted, nothing skipped), marker on the opcode, and the entry is over when the search would change the opcode. Skipping after 10 similar results applies to the bytes after the opcode
 - The completion rate of a worker is the share of the list taken before its current entry. The live view shows one progress bar for the run, entries done out of the total, and the current entry of each worker

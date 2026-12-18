@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -22,6 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 use vmsifter::config::{Config, FuzzerMode};
+use vmsifter::fuzzer::tunnel::Entries;
 use vmsifter::worker::{End, Snapshot, Status};
 
 /// 10 frames per second.
@@ -41,13 +42,13 @@ struct Slow {
 }
 
 /// Draw until `finished` says the workers are. `q` and CTRL-C set `stop`.
-/// `entries`: when the workers share a list of them, the number of the next one, and how many there are.
+/// `entries`: the list the workers share, when they do.
 pub fn run(
     cfg: &Config,
     seed: u64,
     slots: &[u32],
     statuses: &[Status],
-    entries: Option<(&AtomicU64, u64)>,
+    entries: Option<&Entries>,
     stop: &'static AtomicBool,
     finished: impl Fn() -> bool,
 ) -> io::Result<()> {
@@ -86,8 +87,6 @@ pub fn run(
     let mut frames = || -> io::Result<()> {
         loop {
             let over = finished();
-            // before the states: an entry taken since is not counted as done
-            let entries = entries.map(|(next, total)| (next.load(Ordering::Relaxed), total));
             // a copy of each worker's state: no lock is held while drawing
             let workers: Vec<Snapshot> = statuses.iter().map(|s| s.lock().unwrap().clone()).collect();
             if sampled.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
@@ -253,8 +252,7 @@ fn draw(
     bitness: u32,
     slots: &[u32],
     workers: &[Snapshot],
-    // entries taken from the list, out of how many
-    entries: Option<(u64, u64)>,
+    entries: Option<&Entries>,
     slow: &Slow,
     elapsed: Duration,
     stopping: bool,
@@ -277,15 +275,8 @@ fn draw(
     .areas(frame.area());
     let [run, exit_types] = Layout::horizontal([Constraint::Length(46), Constraint::Fill(1)]).areas(middle);
 
-    if let Some((taken, total)) = entries {
-        // Each worker asks for one entry more than the list has, and those being searched are
-        // not done: one per worker that runs, even before it says which, and the one a worker
-        // has left unfinished.
-        let searched = workers
-            .iter()
-            .filter(|worker| worker.end.is_none() || worker.entry.is_some())
-            .count() as u64;
-        let done = taken.min(total).saturating_sub(searched);
+    if let Some(entries) = entries {
+        let (done, total) = (entries.done(), entries.count());
         let width = space.width.saturating_sub(2) as usize;
         let filled = (done as f64 / total as f64 * width as f64) as usize;
         let title = format!(" Entries · {} / {} ", thousands(done), thousands(total));
@@ -470,6 +461,7 @@ fn draw(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -487,8 +479,15 @@ mod tests {
         }
     }
 
+    /// The list of 2,940 entries, `done` of them searched to their end.
+    fn entries(done: u64) -> Entries {
+        let entries = Entries::new(&Config::parse_from(["vmsifter", "--max-prefix-count", "1"])).unwrap();
+        (0..done).for_each(|_| entries.finish());
+        entries
+    }
+
     /// The lines of a screen of 160 columns.
-    fn screen(workers: &[Snapshot], entries: Option<(u64, u64)>) -> Vec<String> {
+    fn screen(workers: &[Snapshot], entries: Option<&Entries>) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
         let slots: Vec<u32> = (0..workers.len() as u32).collect();
         let elapsed = Duration::from_secs(60);
@@ -533,8 +532,7 @@ mod tests {
             .iter()
             .map(|entry| searching(entry, entry))
             .collect();
-        // 1,474 entries taken from the list, of which the 4 being searched
-        let lines = screen(&workers, Some((1_474, 2_940)));
+        let lines = screen(&workers, Some(&entries(1_470)));
         assert!(
             lines.iter().any(|line| line.contains(" Entries · 1,470 / 2,940 ")),
             "{lines:#?}"
@@ -543,14 +541,6 @@ mod tests {
         let bar = under(&lines, " Entries ");
         assert_eq!((bar.matches('█').count(), bar.matches('░').count()), (79, 79), "{bar}");
 
-        // first frame: 3 of the 4 workers have taken their entry, none has said which one yet
-        let lines = screen(&vec![Snapshot::default(); 4], Some((3, 2_940)));
-        assert!(
-            lines.iter().any(|line| line.contains(" Entries · 0 / 2,940 ")),
-            "{lines:#?}"
-        );
-
-        // over: each worker has asked for one more entry than the list has, and searches none
         let workers = vec![
             Snapshot {
                 end: Some(End::Complete),
@@ -558,7 +548,7 @@ mod tests {
             };
             4
         ];
-        let lines = screen(&workers, Some((2_944, 2_940)));
+        let lines = screen(&workers, Some(&entries(2_940)));
         assert!(
             lines.iter().any(|line| line.contains(" Entries · 2,940 / 2,940 ")),
             "{lines:#?}"
@@ -569,13 +559,13 @@ mod tests {
 
     #[test]
     fn each_worker_line_shows_its_entry() {
-        let lines = screen(&[searching(&[0x26, 0x01], &[0x26, 0x01, 0xC0])], Some((247, 2_940)));
+        let lines = screen(&[searching(&[0x26, 0x01], &[0x26, 0x01, 0xC0])], Some(&entries(246)));
         assert_eq!(first_worker(&lines, "entry"), "26 01");
     }
 
     #[test]
     fn no_time_left_and_no_completion_of_a_worker() {
-        let lines = screen(&[searching(&[0x80], &[0x80, 0x00])], Some((129, 245)));
+        let lines = screen(&[searching(&[0x80], &[0x80, 0x00])], Some(&entries(128)));
         let text = lines.join("\n");
         assert!(!text.contains("left"), "{text}");
         // the only percentages are the shares of the exit types
@@ -588,6 +578,7 @@ mod tests {
     fn search_without_entries() {
         let worker = Snapshot {
             range: "[0x00-0x3f]".to_string(),
+            entry: None,
             ..searching(&[], &[0x0F, 0x0B])
         };
         let lines = screen(&[worker], None);

@@ -3,8 +3,7 @@
 
 use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, thread};
 
 use clap::Parser;
@@ -54,23 +53,20 @@ fn run(cfg: &Config) -> io::Result<()> {
     // Declared before the injectors, so dropped after them, on every path out of this function.
     let backend = injector::backend(cfg, &STOP)?;
     let slots = backend.slots(jobs)?;
-    // A wrong fuzzer setting is reported before a parent VM is created for nothing. For the
-    // tunnel, each worker: with a fixed split, its start depends on its share of the search space.
-    let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel {
-        slots.len()
-    } else {
-        1
-    };
-    for worker in 0..checked {
-        // a counter of its own: no entry of the run is taken
-        fuzzer::new(cfg, seed, worker, slots.len(), &Arc::default())?;
+    // A wrong fuzzer setting is reported before a parent VM is created for nothing.
+    // The list of entries is all the tunnels of the workers share, and all their settings can get wrong.
+    let entries = &Entries::shared(cfg)?;
+    if entries.is_none() {
+        // with a fixed split, each worker: its start depends on its share of the search space
+        let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel {
+            slots.len()
+        } else {
+            1
+        };
+        for worker in 0..checked {
+            fuzzer::new(cfg, seed, worker, slots.len(), None)?;
+        }
     }
-    // all that the tunnels of the workers share: the number of the next entry to search
-    let next_entry = &Arc::new(AtomicU64::new(0));
-    // how many there are, for the live view: no list with a fixed split or another fuzzer
-    let nb_entries = (cfg.fuzzer_mode == FuzzerMode::Tunnel && !cfg.tunnel_fixed_split)
-        .then(|| Entries::new(cfg).map(|entries| entries.count()))
-        .transpose()?;
     // one after the other: Xen forks the parent VM for each of them
     let injectors = slots
         .iter()
@@ -94,7 +90,7 @@ fn run(cfg: &Config) -> io::Result<()> {
                 eprintln!("Assign Worker ID {id} => slot {slot}");
                 s.spawn(move || {
                     // a fuzzer that cannot start is an end as well, for who watches the workers
-                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers, next_entry)
+                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers, entries.as_ref())
                         .inspect_err(|e| status.lock().unwrap().end = Some(worker::End::Failed(e.to_string())))?;
                     // the injector is dropped with this thread: stopped before the backend goes
                     worker::run(id, cfg, &mut *fuzzer, &mut *injector, &STOP, status)
@@ -103,8 +99,7 @@ fn run(cfg: &Config) -> io::Result<()> {
             .collect();
         if live {
             // the workers do not depend on it: without a display, they go on
-            let entries = nb_entries.map(|total| (&**next_entry, total));
-            if let Err(e) = tui::run(cfg, seed, &slots, &statuses, entries, &STOP, || {
+            if let Err(e) = tui::run(cfg, seed, &slots, &statuses, entries.as_deref(), &STOP, || {
                 workers.iter().all(|w| w.is_finished())
             }) {
                 eprintln!("No live view: {e}");

@@ -209,12 +209,12 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::{env, fs, process};
 
     use clap::Parser;
 
     use super::*;
+    use crate::fuzzer::tunnel::Entries;
     use crate::{fuzzer, injector};
 
     /// What the live view counts the entries done on: a worker says which entry it searches,
@@ -228,16 +228,15 @@ mod tests {
             let mut cfg = Config::parse_from([&["vmsifter", "--injector-mode", "DISASM"], args].concat());
             cfg.workdir = dir.clone();
             let mut injector = injector::backend(&cfg, &STOP).unwrap().injector(0).unwrap();
-            // the list from its entry 0f
-            let next = Arc::new(0x0F.into());
-            let mut fuzzer = fuzzer::new(&cfg, 0, 0, 1, &next).unwrap();
+            let entries = Entries::shared(&cfg).unwrap();
+            let mut fuzzer = fuzzer::new(&cfg, 0, 0, 1, entries.as_ref()).unwrap();
             let status = Status::default();
             run(0, &cfg, &mut *fuzzer, &mut *injector, &STOP, &status).unwrap();
             let snapshot = status.lock().unwrap();
             (snapshot.end.clone(), snapshot.entry.clone())
         };
-        // 0f alone is incomplete: the search of this entry goes on
-        assert_eq!(end(&["--max-insn", "1"]), (Some(End::MaxInsn), Some(vec![0x0F])));
+        // 00 alone is incomplete: the search of this entry goes on
+        assert_eq!(end(&["--max-insn", "1"]), (Some(End::MaxInsn), Some(vec![0x00])));
         // one byte and no more: each entry is one execution
         assert_eq!(end(&["--insn-buf-size", "1"]), (Some(End::Complete), None));
         assert_eq!(end(&["--tunnel-fixed-split", "--max-insn", "1"]).1, None);
