@@ -93,7 +93,7 @@ The two layers communicate over **Unix domain sockets** (`AF_UNIX`, `SOCK_SEQPAC
 3. `fuzzer.feedback(&res, &mut csv)` — the fuzzer logs to CSV what is final (not a retry) and moves on
 4. Repeat until the fuzzer is done, the injector closes its socket, `--max-insn` is reached or a signal is received
 
-Each worker logs to `{workdir}/worker_{id}.log` and returns `worker::Stats` on completion (execution count, `exit-type` distribution, execution speed).
+Each worker logs to `{workdir}/worker_{id}.log` (for the tunnel, one line per entry it took: `Entry ...` once finished, `Unfinished entry ...` for the one it is stopped on) and returns `worker::Stats` on completion (execution count, `exit-type` distribution, execution speed).
 
 **Injectors** (`src/injector/`): Interface between VMSifter and execution backends. `injector::Backend` is what a run shares, `injector::Injector` runs instructions for one worker.
 
@@ -189,7 +189,7 @@ Every setting is a command-line option (clap, `src/config.rs`) and a `VMSIFTER_*
 
 - `src/`: Rust crate `vmsifter`
   - `main.rs`, `worker.rs`: Orchestration and per-CPU execution
-  - `tui.rs`: Live view of a run (`--ui`), fed by the `worker::Snapshot` each worker publishes every 50 ms
+  - `tui.rs`: Live view of a run (`--ui`), fed by the `worker::Snapshot` each worker publishes every 50 ms and, for the bar of the tunnel, by the entries done of the shared `tunnel::Entries`
   - `config.rs`: Options and environment variables
   - `injector/`: `Backend` and `Injector` traits (`mod.rs`), Xen (`xenvm.rs`) and disassembler (`disasm.rs`) implementations
   - `fuzzer.rs`, `fuzzer/`: `Fuzzer` trait, Random and CSV fuzzers; Tunnel (`tunnel.rs`), Drizzler (`drizzler.rs`)
