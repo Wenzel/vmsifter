@@ -31,7 +31,7 @@ Runs the per-CPU instruction execution loop in a thread. Core loop (`worker::run
 3. Feed the result to the fuzzer (`Fuzzer::feedback()`), which logs it to CSV if it is "final" (not a retry) and moves to the next instruction
 4. Repeat until the fuzzer is done, the injector closes the communication, `max_insn` executions are reached or the stop flag is set
 
-Each worker logs to `{workdir}/worker_{id}.log` (search range, current instruction and speed every `refresh_frequency` executions, one line per finished tunnel entry with the entry, its executions and its seconds, a last one starting with `Unfinished entry` when the worker is stopped before the end of its entry, so that these lines add up to the executions of the worker, final statistics) and returns `worker::Stats` on completion containing execution count, `exit-type` distribution, and execution speed.
+Each worker logs to `{workdir}/worker_{id}.log` (search range, current instruction and speed every `refresh_frequency` executions, one line per finished tunnel entry with the entry, its executions and its seconds, a last one starting with `Unfinished entry` when the worker is stopped before the end of its entry, so that these lines add up to the executions of the worker, for worker 0 the line of the [prefix discovery](#prefix-discovery-fuzzerprefixesrs) and its executions, final statistics) and returns `worker::Stats` on completion containing execution count, `exit-type` distribution, and execution speed.
 
 ### Injectors
 
@@ -96,7 +96,7 @@ The primary fuzzing algorithm. Systematically explores the x86 instruction space
 The search is shared between the workers as a list of **entries** (`tunnel::Entries`):
 
 - **Entry**: a chain of `min_prefix_count` to `max_prefix_count` prefixes, followed by one byte that is not a prefix, the opcode: `01`, `26 01`, `26 26 01`. A prefix alone is never an entry
-- **Order**: shorter chains first, then chains in the order of their bytes, then opcodes in ascending order. The prefixes are those of `x86.prefix`, sorted
+- **Order**: shorter chains first, then chains in the order of their bytes, then opcodes in ascending order. The prefixes are those worker 0 found (see [Prefix discovery](#prefix-discovery-fuzzerprefixesrs)), or those of `x86.prefix` when it is given, sorted
 
   ```
   max 0:    00 01 ... 25 27 ... ff                              245 entries (32-bit)
@@ -113,9 +113,33 @@ The results do not depend on the number of workers nor on timing: the same instr
 
 Entries take from 1 to more than a million executions (`0f`), so the longest entry bounds the duration of a run whatever the number of workers.
 
-**Left out:** in 64-bit mode, the REX bytes `40` to `4f` are not in the prefix list. Each is an entry that practically never ends, as the 64-bit search did before. This waits for the discovery of the prefixes ([#11](https://github.com/Wenzel/vmsifter/issues/11)).
-
 With `tunnel_fixed_split`, the former search runs instead, the one of the Python version: the first bytes are split once between the workers in ranges of equal width (`tunnel::partition()`), each range is one search whose results are compared from one opcode to the next, and with `min_prefix_count` the search starts behind that many prefixes. The ranges are not equal in work, and the rows logged depend on the number of workers. The comparison tests with the Python version use it.
+
+#### Prefix discovery (`fuzzer/prefixes.rs`)
+
+What the tunnel takes for a prefix decides what it tests: a prefix missing from the list is searched as an opcode, through every chain of prefixes that fits in the buffer (`41 26 26 26 ...`), and its entry practically never ends. So the list is not read from the manual: without `x86.prefix`, the tunnel of worker 0 runs `prefixes::Discovery` before it takes its first entry.
+
+A prefix is a byte after which the length of the instruction follows what comes next:
+
+```
+01 c0 is 2 bytes, 26 01 c0 is 3        26: one more, whatever follows
+a2 .. is 5 bytes, 0f a2 is 2           0f: another instruction altogether
+```
+
+Lengths only, bytes in ascending order:
+
+1. For each byte `x`, the length of the shortest complete instruction starting with `x`: zeros after it, one more byte while the result is an EPT execute fault. Anything else is complete, faults included
+2. For each byte `p`, the same for `p x`, for each follower `x`: a byte that has a length, and room for one more byte in the buffer. The search of `p x` stops at one more byte than `x` alone. The **score** of `p` is the share of the followers whose length is exactly one more
+3. `p` is a prefix when its score is 75% or more. Under that it is an opcode: a prefix taken for an opcode shows (its entry does not end), an opcode taken for a prefix would be left out of the campaign without a trace
+
+The result is two lists, opcodes and prefixes, 256 bytes together, the same for a CPU and an execution mode whatever `max_prefix_count` is: the discovery runs instructions with a prefix even when the campaign has none. They are what the list of entries is made of.
+
+- **Workers**: `tunnel::Entries` has no list until worker 0 has found the prefixes. The other workers wait for them when they take their first entry (`Entries::take()`). A worker that waits gives up when worker 0 ends before the end of the discovery, whatever ends it (the run is stopped, `max_insn`, injector gone, error): it has nothing to run, and ends as a fuzzer that is done. Until the prefixes are found, the live view has no total for its bar of the entries, and shows the workers that wait as stalled
+- **Output**: `prefix_scores.csv` in the workdir, one line per byte (`byte,length,followers,one_more,score,prefix`: `66,3,256,230,89.8,yes`). The executions of the discovery are not in the results files; they count in the executions and the statistics of worker 0. Its log has one line: `Prefix discovery: 11 prefix(es) found (26 2e 36 3e 64 65 66 67 f0 f2 f3), 88216 executions, 0.052 s; left out of the campaign: MAX_PREFIX_COUNT is 0`, the last part when no prefix is asked for
+- **Errors**: `min_prefix_count` and `max_prefix_count` are first checked with the 11 prefixes of the manual, before a VM is created, then with those found. A discovery that leaves nothing to search (no opcode, or no prefix when one is asked for) fails worker 0
+- **Not prefixes**: with `x86.prefix` given, that list is used and there is no discovery. The CSV fuzzer and `tunnel_fixed_split` never run it: they use `x86.prefix`, by default the 11 prefixes of the manual
+
+With the disassembler, which knows x86: the 11 prefixes of the manual in 32-bit (lowest score `66`, 89.8%; highest of the other bytes 42.2%), the same and the REX bytes `40` to `4f` in 64-bit (`66`: 91.4%; highest of the other bytes 48.0%), in less than 100,000 executions. What a CPU answers, where many followers fault, is not known yet ([#11](https://github.com/Wenzel/vmsifter/issues/11)).
 
 #### Random (`fuzzer.rs`)
 
@@ -379,7 +403,7 @@ sequenceDiagram
 
 Examples of `exit-type`: `vmexit:37`, `vmexit:48 ept:x`, `vmexit:0 interrupt_type:hw_exc interrupt_vector:invalid_opcode`.
 
-The workdir also receives `worker_{id}.log` per worker, `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` and `parent_vm.cfg`.
+The workdir also receives `worker_{id}.log` per worker, `config.txt`, `cpuinfo`, `prefix_scores.csv` after a [prefix discovery](#prefix-discovery-fuzzerprefixesrs), and with the Xen injector `dmidecode` and `parent_vm.cfg`.
 
 `csvdiff` (`src/bin/csvdiff.rs`) compares two results files row by row, ignoring the performance counters, the order of the registers in `reg-delta` and `insn_info` on I/O exits.
 
