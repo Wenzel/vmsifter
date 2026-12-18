@@ -22,6 +22,10 @@ pub trait Fuzzer: Send {
     fn current(&self) -> Option<&[u8]>;
     /// Take the result of `current` and move on. Whatever is final goes to `out`.
     fn feedback(&mut self, res: &ExecResult, out: &mut CsvOutput) -> io::Result<()>;
+    /// What the last `feedback` finished, when it is worth a line of the log. Given once.
+    fn finished(&mut self) -> Option<String> {
+        None
+    }
     /// The search space, for the log.
     fn range_str(&self) -> String {
         "Undefined".to_string()
