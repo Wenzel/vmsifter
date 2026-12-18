@@ -73,9 +73,10 @@ On each VMEXIT, the C injector:
 2. Captures all general-purpose registers and CR2, and the value at the top of the guest stack
 3. Sends the `InjectorResultMessage` (256-byte struct) to the worker via socket
 4. Receives the next instruction bytes
-5. Writes the instruction to guest memory at address `0xa000 - insn_size`
-6. Resets registers to canary state
-7. Resumes the VM with `VMI_EVENT_RESPONSE_RESET_FORK_STATE`
+5. Puts back the pages an instruction can write to (the stack page, the Drizzler data pages)
+6. Writes the instruction to guest memory at address `0xa000 - insn_size`
+7. Resets registers to canary state
+8. Resumes the VM with `VMI_EVENT_RESPONSE_RESET_FORK_STATE`
 
 ### Fuzzers
 
@@ -303,7 +304,7 @@ Before each instruction executes, all registers are reset to deterministic "cana
 
 The formula is `0x1100 + enum_index`, where the enum order is: RIP(0), RAX(1), RBX(2), RCX(3), RDX(4), RSI(5), RDI(6), RSP(7), RBP(8), R8(9), ..., R15(16), CR2(17). RIP is special-cased: it is set to `0xA000 - insn_size` rather than a canary. The C injector's setup mode accepts other initial values with its `--regs-init-value` flag; `vmsifter` does not pass it.
 
-After each instruction executes and VMEXITs, the fork's state is reset to the parent snapshot (`VMI_EVENT_RESPONSE_RESET_FORK_STATE`), undoing any memory or register modifications the instruction caused. The C injector then overwrites registers with the canary values and writes the next instruction to memory before resuming.
+After each instruction executes and VMEXITs, the fork's state is reset to the parent snapshot (`VMI_EVENT_RESPONSE_RESET_FORK_STATE`), undoing the register modifications the instruction caused. This does not reset the memory of the fork. The canary `rsp` (`0x1107`) makes `0x1000` the stack page, where every canary register points: it is the one page an instruction writes to without a fault (with the Drizzler data pages), every other page being write-protected or not populated. The C injector keeps these pages mapped and copies their initial content back before each instruction, so that a result does not depend on the instructions that ran before. It then overwrites registers with the canary values and writes the next instruction to memory before resuming.
 
 ### XTF Guest Initialization (CPUID Handshake)
 
@@ -408,7 +409,7 @@ Examples of `exit-type`: `vmexit:37`, `vmexit:48 ept:x`, `vmexit:0 interrupt_typ
 
 The workdir also receives `worker_{id}.log` per worker, `config.txt`, `cpuinfo`, `prefix_scores.csv` after a [prefix discovery](#prefix-discovery-fuzzerprefixesrs), and with the Xen injector `dmidecode` and `parent_vm.cfg`.
 
-`csvdiff` (`src/bin/csvdiff.rs`) compares two results files row by row, ignoring the performance counters, the order of the registers in `reg-delta` and `insn_info` on I/O exits.
+`csvdiff` (`src/bin/csvdiff.rs`) compares two results files row by row, ignoring the performance counters, the order of the registers in `reg-delta`, `insn_info` on I/O exits and the values `RDTSC`, `RDTSCP`, `RDRAND` and `RDSEED` leave in the registers.
 
 ## Data Flow
 
