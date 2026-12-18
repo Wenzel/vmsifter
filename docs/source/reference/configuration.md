@@ -94,7 +94,9 @@ Default: `0`
 
 Option: `--max-prefix-count` — Variable: `VMSIFTER_MAX_PREFIX_COUNT`
 
-Maximum amount of prefixes an instruction starts with (`TUNNEL` and `CSV` fuzzers). The `TUNNEL` fuzzer does not run instructions with more, nor a prefix alone. This only applies to its campaign: the discovery of the [prefixes](#prefix) runs instructions with one whatever the value, and with `0` the log of worker 0 says that the prefixes found are left out.
+Maximum amount of prefixes an instruction starts with (`TUNNEL` and `CSV` fuzzers). The `TUNNEL` fuzzer does not run instructions with more, nor a prefix alone. This only applies to its campaign: the discovery of the [prefixes](#prefix) runs instructions with one whatever the value, and with `0` the log of worker 0 and the terminal say that the prefixes found are left out.
+
+The entries are counted on 64 bits: `Tunnel: too many entries, decrease MAX_PREFIX_COUNT` otherwise. With a list of [prefixes](#prefix) given, this is checked before anything runs. With the prefixes of the CPU, their number is not assumed: the error comes at the end of the discovery, once the VM is created, from every worker, and the run fails. With the 27 prefixes the disassembler has in 64-bit, that is from `12`.
 
 Default: `0`
 

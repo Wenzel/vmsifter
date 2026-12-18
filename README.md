@@ -157,7 +157,7 @@ shows as `waiting` in the live view; if worker 0 ends before the end of its disc
 (`--max-insn`, injector gone), it fails, and the run with it. A prefix is a byte after which the
 instruction gets exactly one byte longer, for 75% or more of the bytes that follow it. The
 score of each byte goes to `prefix_scores.csv` in the workdir, nothing of this discovery goes
-to the results files, and the log of worker 0 says what was found, and that it is left out of
+to the results files, and the log of worker 0 and the terminal say what was found, and that it is left out of
 the campaign with the default `--max-prefix-count`, 0:
 `Prefix discovery: 11 prefix(es) found (26 2e 36 3e 64 65 66 67 f0 f2 f3), 88216 executions, 0.052 s; left out of the campaign: MAX_PREFIX_COUNT is 0`.
 With the disassembler these are the 11 prefixes of the manual in 32-bit, and the same with the
