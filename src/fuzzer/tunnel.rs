@@ -4,7 +4,7 @@
 //! The tunnel algorithm: a systematic search of the instruction space.
 //!
 //! The workers take the entries of one list, each entry a search of its own: the rows of a
-//! campaign do not depend on the number of workers.
+//! run do not depend on the number of workers.
 //!
 //! With a fixed split (`--tunnel-fixed-split`), a port of vmsifter/fuzzer/tunnel.py, kept
 //! decision for decision: given the same results, it sends the same instructions and logs
@@ -39,7 +39,7 @@ pub fn partition(nb_parts: usize, start: u8, end: u8) -> io::Result<Vec<(u8, u8)
         .collect())
 }
 
-/// What a campaign searches, in the order the workers take it: every chain of `min_prefix_count`
+/// What a run searches, in the order the workers take it: every chain of `min_prefix_count`
 /// to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode.
 /// Shorter chains first, then chains and opcodes in ascending order.
 /// The list is not stored: entry `n` is computed from `n`.
@@ -113,10 +113,10 @@ pub struct Tunnel {
     len: usize,
     /// Index of the byte being incremented.
     marker: usize,
-    /// Index of the first byte the search changes: 0, or the opcode of an entry, behind its prefixes.
-    first: usize,
-    /// Last value of that byte in the search, included.
-    end_first_byte: u8,
+    /// Index of the leftmost byte the search changes: 0, or the opcode of an entry, behind its prefixes.
+    root: usize,
+    /// Last value of that byte in the search, included: the opcode itself for an entry.
+    last_root: u8,
     previous_length: usize,
     /// The marker byte is searched as two 4-bit columns, the "tunnels": how many times each was skipped ahead.
     split_left: u32,
@@ -137,11 +137,35 @@ pub struct Tunnel {
     /// The list the search takes its entries from, and the number of the next one, shared by
     /// the workers. `None`: a fixed split.
     entries: Option<(Entries, Arc<AtomicU64>)>,
-    /// Number of the entry being searched.
-    entry: u64,
+    /// Number in the list of the entry being searched.
+    entry_number: u64,
 }
 
 impl Tunnel {
+    /// A search of nothing: `new` and `from_entries` say where it starts.
+    fn idle(cfg: &Config) -> Self {
+        Self {
+            buf: vec![0; cfg.insn_buf_size as usize],
+            len: 0,
+            marker: 0,
+            root: 0,
+            last_root: 0,
+            previous_length: 0,
+            split_left: 0,
+            split_right: 0,
+            backwards: false,
+            kind: None,
+            last_complete: None,
+            done: true,
+            mode_prefix: cfg.prefix.0.clone(),
+            prefix_range: cfg.min_prefix_count..=cfg.max_prefix_count,
+            precision: cfg.completion_rate_precision as usize,
+            completion: (0, 0),
+            entries: None,
+            entry_number: 0,
+        }
+    }
+
     /// Search from the instruction `start` to the last one starting with `end_first_byte`.
     pub fn new(start: &[u8], marker: usize, end_first_byte: u8, cfg: &Config) -> io::Result<Self> {
         let size = cfg.insn_buf_size as usize;
@@ -158,8 +182,6 @@ impl Tunnel {
                 start[0]
             )));
         }
-        let mut buf = start.to_vec();
-        buf.resize(size, 0);
         let precision = cfg.completion_rate_precision as usize;
         // As in Python, 100% is where the last first byte begins. With a single first byte to
         // search, that is where the search starts, if not before: 100% is then where it ends.
@@ -167,34 +189,25 @@ impl Tunnel {
         if start[0] == end_first_byte {
             last += leading(&[1], precision);
         }
-        Ok(Self {
-            completion: (leading(&buf, precision), last),
-            buf,
+        let mut tunnel = Self {
+            completion: (leading(start, precision), last),
             len: start.len(),
             marker,
-            first: 0,
-            end_first_byte,
+            last_root: end_first_byte,
             previous_length: start.len(),
-            split_left: 0,
-            split_right: 0,
-            backwards: false,
-            kind: None,
-            last_complete: None,
             done: false,
-            mode_prefix: cfg.prefix.0.clone(),
-            prefix_range: cfg.min_prefix_count..=cfg.max_prefix_count,
-            precision,
-            entries: None,
-            entry: 0,
-        })
+            ..Self::idle(cfg)
+        };
+        tunnel.buf[..start.len()].copy_from_slice(start);
+        Ok(tunnel)
     }
 
     /// Search the entries of the list one after the other, each time the `next` one no worker has taken.
     pub fn from_entries(cfg: &Config, next: Arc<AtomicU64>) -> io::Result<Self> {
-        let entries = Entries::new(cfg)?;
-        // any start will do: next_search() sets the one of each entry
-        let mut tunnel = Self::new(&vec![0; cfg.insn_buf_size as usize], 0, 0, cfg)?;
-        tunnel.entries = Some((entries, next));
+        let mut tunnel = Self {
+            entries: Some((Entries::new(cfg)?, next)),
+            ..Self::idle(cfg)
+        };
         tunnel.next_search();
         Ok(tunnel)
     }
@@ -210,12 +223,13 @@ impl Tunnel {
             self.done = true;
             return;
         };
+        self.done = false;
         self.buf[len..].fill(0);
-        self.entry = n;
+        self.entry_number = n;
         self.len = len;
         self.marker = len - 1;
-        self.first = len - 1;
-        self.end_first_byte = self.buf[len - 1];
+        self.root = len - 1;
+        self.last_root = self.buf[len - 1];
         self.previous_length = len;
         self.split_left = 0;
         self.split_right = 0;
@@ -284,8 +298,8 @@ impl Tunnel {
     /// Move to the next instruction. False when the search is over: `done`, or on the next entry.
     fn increment_last_byte(&mut self) -> bool {
         loop {
-            // end_first_byte is inclusive: stop only once that first byte itself is used up
-            if self.marker == self.first && self.buf[self.first] >= self.end_first_byte {
+            // last_root is inclusive: stop only once that value itself is used up
+            if self.marker == self.root && self.buf[self.root] >= self.last_root {
                 self.next_search();
                 return false;
             }
@@ -316,7 +330,7 @@ impl Tunnel {
         }
         if let Some((entries, _)) = &self.entries {
             // the entries before this one, out of the whole list
-            return self.entry as f64 * 100.0 / entries.count() as f64;
+            return self.entry_number as f64 * 100.0 / entries.count() as f64;
         }
         let (first, last) = self.completion;
         let current = leading(&self.buf[..self.len], self.precision);
@@ -356,7 +370,7 @@ impl Fuzzer for Tunnel {
         } else {
             // complete instruction
             let len = self.len;
-            if len > self.first + 1 && self.buf[len - 1] == 0 && len as u32 != res.insn_length {
+            if len > self.root + 1 && self.buf[len - 1] == 0 && len as u32 != res.insn_length {
                 // the CPU did not use the whole of it: retry one byte shorter
                 self.backwards = true;
                 self.last_complete = Some((len, res.clone()));
@@ -369,7 +383,7 @@ impl Fuzzer for Tunnel {
             self.increment_last_byte();
         }
         // no strict equality: the search skips a few bytes ahead sometimes (see update_marker)
-        if self.buf[self.first] > self.end_first_byte {
+        if self.buf[self.root] > self.last_root {
             self.next_search();
         }
         Ok(())
@@ -378,7 +392,7 @@ impl Fuzzer for Tunnel {
     fn range_str(&self) -> String {
         match &self.entries {
             Some((entries, _)) => format!("{} entries", entries.count()),
-            None => format!("[0x{}-0x{:02x}]", hex(&self.buf[..self.len]), self.end_first_byte),
+            None => format!("[0x{}-0x{:02x}]", hex(&self.buf[..self.len]), self.last_root),
         }
     }
 
@@ -387,8 +401,8 @@ impl Fuzzer for Tunnel {
     }
 
     fn entry(&self) -> Option<&[u8]> {
-        // its prefixes and its opcode, the first byte the search changes
-        (self.entries.is_some() && !self.done).then(|| &self.buf[..=self.first])
+        // its prefixes and its opcode
+        (self.entries.is_some() && !self.done).then(|| &self.buf[..=self.root])
     }
 
     /// The instruction with its marker byte highlighted, and the completion rate: `00 [c0] 00  | 0.2930%`.
@@ -411,7 +425,8 @@ impl Fuzzer for Tunnel {
     }
 }
 
-/// One test per test of tests/unit/test_tunnel.py and tests/unit/test_partition.py, same names.
+/// The tests of tests/unit/test_tunnel.py and tests/unit/test_partition.py of the Python version,
+/// under the same names. Those of the entries, and a few more, have no counterpart there.
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

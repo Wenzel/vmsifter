@@ -371,7 +371,7 @@ fn each_finished_entry_is_a_line_of_a_worker_log() {
 }
 
 #[test]
-fn the_executions_of_the_entry_lines_add_up_to_those_of_the_campaign() {
+fn the_executions_of_the_entry_lines_add_up_to_those_of_the_run() {
     let (host, printed, [lines, _]) = entry_lines("tunnel-entry-sum", &[]);
     let logged: u64 = lines.iter().map(|(_, executions)| executions).sum();
     // "Worker 0 fuzzing complete: 1234 insn, 5678 insn/sec": worker::Stats
