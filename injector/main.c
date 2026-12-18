@@ -6,6 +6,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <string.h>
+#include <sys/mman.h>
+// xc_map_foreign_range()
+#define XC_WANT_COMPAT_MAP_FOREIGN_API
 #include "private.h"
 
 bool debug;
@@ -287,6 +290,53 @@ static void mark_populated(addr_t addr)
 }
 
 /*
+ * Pages an instruction can write to without a fault. Resetting the state of the fork does
+ * not put its memory back: they are, before each instruction, or a result would depend on
+ * what ran before it.
+ */
+static struct writable_page {
+    addr_t gfn;
+    uint8_t *mapped;
+    uint8_t clean[0x1000];
+} writable_pages[32];
+static unsigned int nr_writable_pages;
+
+static void mark_writable(addr_t addr)
+{
+    for ( unsigned int i = 0; i < nr_writable_pages; i++ )
+        if ( writable_pages[i].gfn == addr >> 12 )
+            return;
+
+    if ( nr_writable_pages == sizeof(writable_pages)/sizeof(writable_pages[0]) )
+    {
+        fprintf(stderr, "[%d] Too many writable pages\n", pinned_cpu);
+        exit(1);
+    }
+    writable_pages[nr_writable_pages++].gfn = addr >> 12;
+}
+
+/* Once setup_memory() is done: what these pages hold now is what they are put back to */
+static bool save_writable_pages(uint32_t forkid)
+{
+    for ( unsigned int i = 0; i < nr_writable_pages; i++ )
+    {
+        struct writable_page *page = &writable_pages[i];
+        // mapped once: a write through LibVMI for each instruction costs 25% of the speed
+        page->mapped = xc_map_foreign_range(xc, forkid, sizeof(page->clean), PROT_READ | PROT_WRITE, page->gfn);
+        if ( !page->mapped )
+            return false;
+        memcpy(page->clean, page->mapped, sizeof(page->clean));
+    }
+    return true;
+}
+
+static void restore_writable_pages(void)
+{
+    for ( unsigned int i = 0; i < nr_writable_pages; i++ )
+        memcpy(writable_pages[i].mapped, writable_pages[i].clean, sizeof(writable_pages[i].clean));
+}
+
+/*
  * Trigger full dedup of the underlying pages
  */
 static inline void page_dedup(vmi_instance_t vmi, addr_t addr, vmi_mem_access_t perm)
@@ -296,6 +346,8 @@ static inline void page_dedup(vmi_instance_t vmi, addr_t addr, vmi_mem_access_t 
     vmi_write_8_pa(vmi, addr, &tmp);
     vmi_set_mem_event(vmi, addr>>12, perm, 0);
     mark_populated(addr);
+    if ( !(perm & VMI_MEMACCESS_W) )
+        mark_writable(addr);
 }
 
 static void setup_memory(vmi_instance_t vmi)
@@ -325,6 +377,7 @@ static void setup_memory(vmi_instance_t vmi)
             vmi_write_pa(vmi, i << 12, 0x1000, &canary, NULL);
             vmi_set_mem_event(vmi, i, VMI_MEMACCESS_X, 0);
             mark_populated(i << 12);
+            mark_writable(i << 12);
             if ( vmi_get_page_mode(vmi, 0) != VMI_PM_NONE )
             {
                 populate_pagetable_pages(vmi, start_regs.x86.cr3, i<<12);
@@ -448,6 +501,8 @@ static event_response_t exit_cb(vmi_instance_t vmi, vmi_event_t *event)
             printf("%.2x", input_msg->insn[i]);
         printf("\n");
     }
+
+    restore_writable_pages();
 
     ACCESS_CONTEXT(ctx,
         .pm = event->page_mode,
@@ -598,6 +653,11 @@ static bool fuzz(uint32_t domid, char *input, char *sock, uint16_t pinned_cpu)
         goto done;
 
     setup_memory(vmi);
+    if ( !save_writable_pages(forkid) )
+    {
+        perror("Mapping the writable pages failed\n");
+        goto done;
+    }
     vmi_register_event(vmi, &exit_event);
 
     loop(vmi);
