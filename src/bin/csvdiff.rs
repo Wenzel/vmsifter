@@ -10,7 +10,9 @@
 //! What changes from one run to the next on the same CPU is not a difference:
 //! - the performance counters: mismatches are counted per counter;
 //! - the order of the registers in reg-delta (the Python version has no fixed one);
-//! - `insn_info` on I/O exits (vmexit:30), where the CPU leaves most of its bits undefined.
+//! - `insn_info` on I/O exits (vmexit:30), where the CPU leaves most of its bits undefined;
+//! - `cpu_len` on hardware exceptions, where the CPU leaves the instruction length undefined;
+//! - the values RDTSC, RDTSCP, RDRAND and RDSEED leave in the registers.
 //!
 //! Exit status: 0 same, 1 different, 2 cannot compare.
 
@@ -18,6 +20,8 @@ use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::process::ExitCode;
+
+use iced_x86::{Decoder, DecoderOptions, Mnemonic};
 
 const COLUMNS: [&str; 12] = [
     "insn",
@@ -42,8 +46,34 @@ fn sorted_tokens(field: &str) -> Vec<&str> {
     tokens
 }
 
-fn without_insn_info(misc: &str) -> impl Iterator<Item = &str> {
-    misc.split(' ').filter(|token| !token.starts_with("insn_info:"))
+/// The tokens of a misc field, but the one of this key.
+fn without<'a>(misc: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
+    misc.split(' ').filter(move |token| !token.starts_with(key))
+}
+
+/// An instruction that reads the time or a random number: what it leaves in the registers
+/// is another value at each execution.
+fn time_or_random(insn: &str) -> bool {
+    let bytes: Option<Vec<u8>> = (0..insn.len())
+        .step_by(2)
+        .map(|at| insn.get(at..at + 2).and_then(|byte| u8::from_str_radix(byte, 16).ok()))
+        .collect();
+    let Some(bytes) = bytes else { return false };
+    // these four are the same instructions in 32-bit
+    let decoded = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
+    decoded.len() == bytes.len()
+        && matches!(
+            decoded.mnemonic(),
+            Mnemonic::Rdtsc | Mnemonic::Rdtscp | Mnemonic::Rdrand | Mnemonic::Rdseed
+        )
+}
+
+/// The registers of a reg-delta, without their values.
+fn sorted_registers(field: &str) -> Vec<&str> {
+    sorted_tokens(field)
+        .into_iter()
+        .map(|token| token.split_once(':').map_or(token, |(register, _)| register))
+        .collect()
 }
 
 /// Read a row without its line end. None at the end of the file.
@@ -77,6 +107,8 @@ fn run(path_a: &str, path_b: &str) -> io::Result<bool> {
     // per column: rows that differ, or for the counters, rows where they do not match
     let mut by_column = [0u64; COLUMNS.len()];
     let mut insn_info_ignored = 0u64;
+    let mut cpu_len_ignored = 0u64;
+    let mut time_or_random_ignored = 0u64;
     let mut line = 1u64;
     loop {
         let (more_a, more_b) = (read_row(&mut a, &mut row_a)?, read_row(&mut b, &mut row_b)?);
@@ -115,8 +147,22 @@ fn run(path_a: &str, path_b: &str) -> io::Result<bool> {
             }
             match *name {
                 "reg-delta" if sorted_tokens(field_a) == sorted_tokens(field_b) => {}
-                "misc" if fields_a[2] == "vmexit:30" && without_insn_info(field_a).eq(without_insn_info(field_b)) => {
+                "reg-delta"
+                    if time_or_random(fields_a[0]) && sorted_registers(field_a) == sorted_registers(field_b) =>
+                {
+                    time_or_random_ignored += 1
+                }
+                "misc"
+                    if fields_a[2] == "vmexit:30"
+                        && without(field_a, "insn_info:").eq(without(field_b, "insn_info:")) =>
+                {
                     insn_info_ignored += 1
+                }
+                "misc"
+                    if fields_a[2].contains("interrupt_type:hw_exc")
+                        && without(field_a, "cpu_len:").eq(without(field_b, "cpu_len:")) =>
+                {
+                    cpu_len_ignored += 1
                 }
                 name if name.starts_with("pfct") => by_column[column] += 1,
                 _ => {
@@ -141,6 +187,12 @@ fn run(path_a: &str, path_b: &str) -> io::Result<bool> {
     }
     if insn_info_ignored != 0 {
         println!("  insn_info of I/O exits: {insn_info_ignored} rows not matching, ignored");
+    }
+    if cpu_len_ignored != 0 {
+        println!("  cpu_len of hardware exceptions: {cpu_len_ignored} rows not matching, ignored");
+    }
+    if time_or_random_ignored != 0 {
+        println!("  registers of RDTSC, RDTSCP, RDRAND, RDSEED: {time_or_random_ignored} rows not matching, ignored");
     }
     for (name, count) in COLUMNS.iter().zip(by_column) {
         if name.starts_with("pfct") {

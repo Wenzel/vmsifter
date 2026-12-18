@@ -4,8 +4,10 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Lines};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::{Config, FuzzerMode};
+use crate::hex_spaced;
 use crate::output::CsvOutput;
 use crate::result::ExecResult;
 
@@ -28,27 +30,31 @@ pub trait Fuzzer: Send {
     fn marker(&self) -> Option<usize> {
         None
     }
-    /// Share of the search space covered so far, in percent.
-    fn completion(&self) -> Option<f64> {
+    /// The entry being searched, for the log and the display: `None` when the search space is not a list of them.
+    fn entry(&self) -> Option<&[u8]> {
         None
     }
     /// Where the search is, for the log.
     fn progress(&self) -> String {
         // the bytes, padded to the 15 of the longest x86 instruction
-        let bytes: Vec<String> = self
-            .current()
-            .unwrap_or_default()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        format!("{:<44}", bytes.join(" "))
+        format!("{:<44}", hex_spaced(self.current().unwrap_or_default()))
     }
 }
 
-/// The fuzzer of `worker`, one of `nb_workers` sharing the search space.
-pub fn new(cfg: &Config, seed: u64, worker: usize, nb_workers: usize) -> io::Result<Box<dyn Fuzzer>> {
+/// The fuzzer of `worker`, one of `nb_workers` sharing the search space. `entries` is what
+/// `tunnel::Entries::shared` gave for the run: the list its tunnels take from.
+pub fn new(
+    cfg: &Config,
+    seed: u64,
+    worker: usize,
+    nb_workers: usize,
+    entries: Option<&Arc<tunnel::Entries>>,
+) -> io::Result<Box<dyn Fuzzer>> {
     Ok(match cfg.fuzzer_mode {
-        FuzzerMode::Tunnel => Box::new(tunnel::Tunnel::for_worker(cfg, worker, nb_workers)?),
+        FuzzerMode::Tunnel => match entries {
+            Some(entries) => Box::new(tunnel::Tunnel::from_entries(cfg, Arc::clone(entries))),
+            None => Box::new(tunnel::Tunnel::for_worker(cfg, worker, nb_workers)?),
+        },
         FuzzerMode::Random => Box::new(Random::new(seed, worker, cfg.insn_buf_size)),
         FuzzerMode::Csv => {
             let path = cfg

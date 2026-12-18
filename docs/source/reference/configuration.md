@@ -85,7 +85,7 @@ Option: `--min-prefix-count` — Variable: `VMSIFTER_MIN_PREFIX_COUNT`
 
 Minimum amount of prefixes an instruction starts with.
 
-- `TUNNEL` fuzzer: only instructions with at least that many leading [prefixes](#prefix) are searched.
+- `TUNNEL` fuzzer: the [entries](#tunnel_fixed_split) of the search have `min_prefix_count` to `max_prefix_count` leading [prefixes](#prefix). Instructions with fewer are not run.
 - `CSV` fuzzer: when not `0`, each instruction also runs behind every sequence of `min_prefix_count` to `max_prefix_count` prefixes that fits in the buffer.
 
 Default: `0`
@@ -94,9 +94,25 @@ Default: `0`
 
 Option: `--max-prefix-count` — Variable: `VMSIFTER_MAX_PREFIX_COUNT`
 
-Maximum amount of prefixes an instruction starts with (`TUNNEL` and `CSV` fuzzers).
+Maximum amount of prefixes an instruction starts with (`TUNNEL` and `CSV` fuzzers). The `TUNNEL` fuzzer does not run instructions with more, nor a prefix alone.
 
 Default: `0`
+
+### `tunnel_fixed_split`
+
+Option: `--tunnel-fixed-split` — Variable: `VMSIFTER_TUNNEL_FIXED_SPLIT`
+
+How the `TUNNEL` fuzzer shares its search between the workers.
+
+By default, the search is a list of entries that all workers take from. An entry is `min_prefix_count` to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode: `01`, `26 01`. The list has shorter prefix chains first, then chains and opcodes in ascending order: 245 entries with the default prefixes and no prefix asked for, 2,940 with up to 1, 32,585 with up to 2. A worker searches every instruction starting with its entry, then takes the next one. The results do not depend on the number of workers: the same rows are logged, in another order and in other files. There can be more jobs than entries.
+
+With this option, the former search runs, the one of the Python version: the first bytes are split once between the workers, in ranges of equal width. Most workers finish early, and the results depend on the number of workers, since a search compares each result with the previous one across opcodes. A search behind prefixes (`min_prefix_count` not `0`) then needs one worker. The comparison tests with the Python version use this option.
+
+:::{Note}
+In 64-bit mode the REX bytes (`0x40`-`0x4f`) are not in the prefix list: each is an entry that practically never ends. This is left to the discovery of the prefixes ([#11](https://github.com/Wenzel/vmsifter/issues/11)).
+:::
+
+Default: `false`
 
 ### `workdir`
 
@@ -148,7 +164,7 @@ Default: `0`
 
 Option: `--ui <auto|tui|plain>` — Variable: `VMSIFTER_UI`
 
-What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
+What a run shows while the workers fuzz. `tui` is a live view of the workers and of the statistics of the run, in which `q` and CTRL-C stop the run. For the `TUNNEL` fuzzer it shows one progress bar, entries done out of the total, and the current entry of each worker. `plain` only prints messages. `auto` is `tui` when the input and the error output are a terminal, `plain` otherwise.
 
 The logs and the results are the same in both.
 
@@ -172,7 +188,7 @@ Default: `pcore`
 
 Option: `--completion-rate-precision` — Variable: `VMSIFTER_COMPLETION_RATE_PRECISION`
 
-`TUNNEL` fuzzer: number of leading instruction bytes the completion rate shown in the worker log is computed on, and its number of decimals. From `1` to `6`.
+`TUNNEL` fuzzer: number of decimals of the completion rate shown in the worker log, and with [`tunnel_fixed_split`](#tunnel_fixed_split) the number of leading instruction bytes it is computed on. From `1` to `6`.
 
 Default: `4`
 

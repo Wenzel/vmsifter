@@ -123,6 +123,11 @@ pub struct Config {
     #[arg(long, env = "VMSIFTER_MAX_PREFIX_COUNT", default_value_t = 0)]
     pub max_prefix_count: usize,
 
+    /// Tunnel fuzzer: split the first bytes once between the workers, as the Python version
+    /// did, instead of sharing a list of entries
+    #[arg(long, env = "VMSIFTER_TUNNEL_FIXED_SPLIT", value_parser = FalseyValueParser::new())]
+    pub tunnel_fixed_split: bool,
+
     /// What a run shows while the workers fuzz
     #[arg(long, env = "VMSIFTER_UI", ignore_case = true, default_value = "auto")]
     pub ui: Ui,
@@ -177,7 +182,8 @@ pub struct Config {
     )]
     pub prefix: PrefixList,
 
-    /// Tunnel fuzzer: leading bytes the completion rate is computed on, and its number of decimals
+    /// Tunnel fuzzer: decimals of the completion rate in the worker log, and with
+    /// --tunnel-fixed-split the leading bytes it is computed on
     // 6 at most: the rate is computed with floats, exact up to there
     #[arg(long, env = "VMSIFTER_COMPLETION_RATE_PRECISION", default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=6))]
     pub completion_rate_precision: u8,
