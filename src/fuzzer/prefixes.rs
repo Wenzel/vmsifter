@@ -24,8 +24,9 @@ const SCORES: &str = "prefix_scores.csv";
 /// Past the last instruction to measure: `ff` behind `ff`.
 const END: usize = 257 << 8;
 
-/// What worker 0 runs before the campaign: at its end the list of entries has its prefixes.
-/// Dropped before that, the workers that wait for them give up.
+/// What worker 0 runs before its campaign: the list of entries has each opcode as soon as it
+/// is told from a prefix, and its prefixes at the end. Dropped before that, the workers that
+/// wait for more have an error.
 pub struct Discovery {
     cfg: Config,
     entries: Arc<Entries>,
@@ -66,6 +67,18 @@ impl Discovery {
         (1..self.buf.len()).contains(&self.lengths[byte])
     }
 
+    fn followers(&self) -> usize {
+        (0..256).filter(|&byte| self.follows(byte)).count()
+    }
+
+    /// 75% or more, once every follower was tried behind `byte`. Under that, an opcode: a prefix
+    /// taken for an opcode shows, its entry does not end; an opcode taken for a prefix would be
+    /// left out of the campaign without a trace.
+    fn is_prefix(&self, byte: usize) -> bool {
+        let followers = self.followers();
+        followers != 0 && self.one_more[byte] * 4 >= followers * 3
+    }
+
     /// Take the result of `current` and move on. After the last one, the list of entries is given
     /// its prefixes: returns what the log says of them.
     pub fn feedback(&mut self, res: &ExecResult) -> io::Result<Option<String>> {
@@ -91,10 +104,19 @@ impl Discovery {
             Some(prefix) => self.one_more[prefix] += usize::from(complete && self.len == longest),
             None => self.lengths[byte] = if complete { self.len } else { 0 },
         }
+        // the bytes every follower was tried behind
+        let scored = |at: usize| (at >> 8).saturating_sub(1);
+        let before = scored(self.at);
         loop {
             self.at += 1;
             if self.at < 256 || self.at == END || self.follows(self.at & 0xFF) {
                 break;
+            }
+        }
+        // no need of the other bytes to tell an opcode: the other workers can take it
+        for byte in before..scored(self.at) {
+            if !self.is_prefix(byte) {
+                self.entries.opcode(byte as u8);
             }
         }
         if self.at == END {
@@ -113,12 +135,8 @@ impl Discovery {
 
     /// Every byte is scored: tell the prefixes from the opcodes, and give them to the list of entries.
     fn found(&self) -> io::Result<String> {
-        let followers = (0..256).filter(|&byte| self.follows(byte)).count();
-        // 75% or more. Under that, an opcode: a prefix taken for an opcode shows, its entry does not
-        // end; an opcode taken for a prefix would be left out of the campaign without a trace
-        let prefixes: Vec<u8> = (0..=0xFF)
-            .filter(|&byte| followers != 0 && self.one_more[byte as usize] * 4 >= followers * 3)
-            .collect();
+        let followers = self.followers();
+        let prefixes: Vec<u8> = (0..=0xFF).filter(|&byte| self.is_prefix(byte as usize)).collect();
         let mut scores = String::from("byte,length,followers,one_more,score,prefix\n");
         for byte in 0..=0xFF {
             let (length, one_more) = (self.lengths[byte as usize], self.one_more[byte as usize]);
@@ -170,13 +188,184 @@ mod tests {
     use crate::output::CsvOutput;
     use crate::result::{ExecResult, EXIT_MTF};
 
-    /// Worker 0 of a run of `args` with the disassembler, up to the end of its discovery:
-    /// what it has for the log, its tunnel, the list of the run and the workdir.
-    fn discover(test: &str, args: &[&str]) -> (String, Tunnel, Arc<Entries>, PathBuf) {
+    /// The settings of a run of `args`, in a workdir of its own, and its list.
+    fn run(test: &str, args: &[&str]) -> (Config, Arc<Entries>) {
         let mut cfg = Config::parse_from([&["vmsifter"], args].concat());
         cfg.workdir = env::temp_dir().join(format!("vmsifter-test-prefixes-{test}-{}", process::id()));
         fs::create_dir_all(&cfg.workdir).unwrap();
         let entries = Entries::shared(&cfg).unwrap().unwrap();
+        (cfg, entries)
+    }
+
+    /// A worker of such a run, with the disassembler.
+    struct Worker {
+        tunnel: Tunnel,
+        out: CsvOutput,
+        bitness: u32,
+    }
+
+    fn worker(cfg: &Config, entries: &Arc<Entries>, id: usize) -> Worker {
+        Worker {
+            tunnel: Tunnel::from_entries(cfg, Arc::clone(entries), id),
+            out: CsvOutput::create(&cfg.workdir, id).unwrap(),
+            bitness: cfg.exec_mode.bitness(),
+        }
+    }
+
+    /// Worker 0, once it has measured each byte alone, up to `ff`: what is left of its discovery
+    /// is to try every follower behind each byte, in ascending order.
+    fn first_worker(cfg: &Config, entries: &Arc<Entries>) -> Worker {
+        let mut first = worker(cfg, entries, 0);
+        first.run_to(|insn| insn[0] == 0xFF);
+        first
+    }
+
+    impl Worker {
+        /// Run its instruction: false when it has none.
+        fn step(&mut self) -> bool {
+            let Some(insn) = self.tunnel.current() else {
+                return false;
+            };
+            let res = disasm::exec(self.bitness, insn);
+            self.tunnel.feedback(&res, &mut self.out).unwrap();
+            true
+        }
+
+        /// Run its instructions up to the first one `stop` holds for, or until it has none.
+        fn run_to(&mut self, stop: impl Fn(&[u8]) -> bool) {
+            while self.tunnel.current().is_some_and(|insn| !stop(insn)) {
+                self.step();
+            }
+        }
+
+        /// For worker 0: on with its discovery up to the first instruction behind `byte`. The
+        /// bytes under it have their score.
+        fn score_under(&mut self, byte: u8) {
+            self.run_to(|insn| insn[0] == byte);
+        }
+
+        /// The entry it has once it has waited for it, in a thread of its own: whether it waits
+        /// before or after worker 0 has told enough.
+        fn waited(mut self) -> mpsc::Receiver<Result<Option<Vec<u8>>, String>> {
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let waited = self.tunnel.wait().map_err(|error| error.to_string());
+                sender
+                    .send(waited.map(|()| self.tunnel.entry().map(<[u8]>::to_vec)))
+                    .unwrap();
+            });
+            receiver
+        }
+    }
+
+    /// With no prefix asked for, the entries are the opcodes, in the order worker 0 scores them.
+    #[test]
+    fn an_opcode_is_an_entry_as_soon_as_worker_0_has_told_it_from_a_prefix() {
+        let (cfg, entries) = run("early", &[]);
+        let mut first = first_worker(&cfg, &entries);
+        first.score_under(0x01);
+        // 00 is not a prefix: the first entry, for whoever takes it, while the list has no end yet
+        assert_eq!(entries.count(), None);
+        let second = worker(&cfg, &entries, 1);
+        assert!(!second.tunnel.waiting());
+        assert_eq!(second.tunnel.current(), Some(&[0x00][..]));
+        // what its log says of a list with no end
+        assert_eq!(second.tunnel.range_str(), "entries, while worker 0 finds the prefixes");
+        assert!(
+            second.tunnel.progress().ends_with(" | ?%"),
+            "{}",
+            second.tunnel.progress()
+        );
+        // the next one is 01, or 02 if 01 is a prefix: not known before 01 has its score
+        let third = worker(&cfg, &entries, 2);
+        assert!(third.tunnel.waiting());
+        assert_eq!((third.tunnel.current(), third.tunnel.entry()), (None, None));
+        let third = third.waited();
+        first.score_under(0x02);
+        assert_eq!(entries.count(), None);
+        assert_eq!(third.recv_timeout(Duration::from_secs(20)), Ok(Ok(Some(vec![0x01]))));
+        fs::remove_dir_all(cfg.workdir).unwrap();
+    }
+
+    /// An entry with a prefix is not known before the list of the prefixes is: the opcodes worker 0
+    /// has told so far are not enough.
+    #[test]
+    fn an_entry_with_a_prefix_waits_for_the_end_of_the_discovery() {
+        let (cfg, entries) = run("late", &["--min-prefix-count", "1", "--max-prefix-count", "1"]);
+        let mut first = first_worker(&cfg, &entries);
+        first.score_under(0x30);
+        let second = worker(&cfg, &entries, 1);
+        assert!(second.tunnel.waiting());
+        let second = second.waited();
+        // up to the end of the discovery: worker 0 is on its own first entry
+        first.run_to(|_| entries.count().is_some());
+        // 245 opcodes behind each of the 11 prefixes
+        assert_eq!(entries.count(), Some(2_695));
+        assert_eq!(
+            second.recv_timeout(Duration::from_secs(20)),
+            Ok(Ok(Some(vec![0x26, 0x00])))
+        );
+        assert_eq!(first.tunnel.entry(), Some(&[0x26, 0x01][..]));
+        fs::remove_dir_all(cfg.workdir).unwrap();
+    }
+
+    /// What the workers 0 to n of a run logged, sorted: whichever of them logged a row.
+    fn rows(cfg: &Config, workers: Vec<Worker>) -> Vec<String> {
+        let mut rows = vec![];
+        for (id, mut worker) in workers.into_iter().enumerate() {
+            worker.out.flush().unwrap();
+            for file in ["results", "invalid_instructions"] {
+                let csv = fs::read_to_string(cfg.workdir.join(format!("{file}_{id}.csv"))).unwrap();
+                rows.extend(csv.lines().skip(1).map(str::to_string));
+            }
+        }
+        rows.sort_unstable();
+        fs::remove_dir_all(&cfg.workdir).unwrap();
+        rows
+    }
+
+    /// An entry is the same search whenever it is taken: the rows of workers that take entries
+    /// during the discovery are those of a worker alone, whose campaign starts at the end of it.
+    #[test]
+    fn the_rows_do_not_depend_on_what_is_searched_during_the_discovery() {
+        // up to 1 prefix, in a buffer short enough for a whole campaign
+        let args = ["--insn-buf-size", "3", "--max-prefix-count", "1"];
+        let (cfg, entries) = run("rows-alone", &args);
+        let mut alone = worker(&cfg, &entries, 0);
+        alone.run_to(|_| false);
+        assert_eq!((Some(entries.done()), entries.count()), (Some(2_940), Some(2_940)));
+        let expected = rows(&cfg, vec![alone]);
+        assert!(expected.len() > 10_000, "{} rows", expected.len());
+
+        let (cfg, entries) = run("rows-early", &args);
+        let mut first = first_worker(&cfg, &entries);
+        first.score_under(0x30);
+        // every opcode told so far is searched before the discovery goes on: 00 to 2f, but 26 and 2e
+        let mut second = worker(&cfg, &entries, 1);
+        second.run_to(|_| false);
+        assert!(second.tunnel.waiting());
+        assert_eq!((entries.done(), entries.count()), (46, None));
+        let mut third = worker(&cfg, &entries, 2);
+        first.run_to(|_| entries.count().is_some());
+        // what they waited for is known: 30 and 31, when worker 0 is on 32
+        second.tunnel.wait().unwrap();
+        third.tunnel.wait().unwrap();
+        assert_eq!(
+            [&first, &second, &third].map(|worker| worker.tunnel.entry().unwrap()[0]),
+            [0x32, 0x30, 0x31]
+        );
+        // to the end of the list, one instruction each in turn
+        let mut workers = vec![first, second, third];
+        while workers.iter_mut().fold(false, |ran, worker| worker.step() | ran) {}
+        assert_eq!(Some(entries.done()), entries.count());
+        // not assert_eq: thousands of rows
+        assert!(rows(&cfg, workers) == expected);
+    }
+
+    /// Worker 0 of a run of `args` with the disassembler, up to the end of its discovery:
+    /// what it has for the log, its tunnel, the list of the run and the workdir.
+    fn discover(test: &str, args: &[&str]) -> (String, Tunnel, Arc<Entries>, PathBuf) {
+        let (cfg, entries) = run(test, args);
         let mut tunnel = Tunnel::from_entries(&cfg, Arc::clone(&entries), 0);
         let mut out = CsvOutput::create(&cfg.workdir, 0).unwrap();
         loop {
@@ -202,7 +391,7 @@ mod tests {
             let (report, tunnel, entries, workdir) = discover(&format!("found-{mode}"), &["--exec-mode", mode]);
             assert!(report.starts_with(&format!("Prefix discovery: {found}, ")), "{report}");
             // the campaign is next, on a list made of what was found: every other byte is an opcode
-            assert_eq!(entries.count(), count);
+            assert_eq!(entries.count(), Some(count));
             assert_eq!(tunnel.entry(), Some(&[0x00][..]));
             assert_eq!(tunnel.current(), Some(&[0x00][..]));
             // nothing of the discovery in the results
@@ -213,22 +402,28 @@ mod tests {
         }
     }
 
+    /// Worker 0 is over before the end of its discovery, whatever stopped it: a worker that waits
+    /// for it has an error, not a search that is done.
     #[test]
-    fn a_worker_waits_for_the_discovery_and_gives_up_when_worker_0_ends_before_its_end() {
-        let cfg = Config::parse_from(["vmsifter"]);
-        let entries = Entries::shared(&cfg).unwrap().unwrap();
-        let first = Tunnel::from_entries(&cfg, Arc::clone(&entries), 0);
-        let (sender, receiver) = mpsc::channel();
-        let waiting = thread::spawn(move || {
-            let tunnel = Tunnel::from_entries(&cfg, entries, 1);
-            sender.send(tunnel.current().map(<[u8]>::to_vec)).unwrap();
-        });
-        // no entry without the prefixes
-        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
-        // worker 0 is over, whatever stopped it: nothing left to run for who waited
+    fn waiting_for_a_worker_0_that_ended_before_the_end_of_its_discovery_is_an_error() {
+        const ENDED: &str = "Tunnel: worker 0 ended before the end of its prefix discovery";
+        let (cfg, entries) = run("ended", &[]);
+        let mut first = first_worker(&cfg, &entries);
+        first.score_under(0x01);
+        let mut second = worker(&cfg, &entries, 1);
+        let third = worker(&cfg, &entries, 2);
+        assert!(third.tunnel.waiting());
+        let third = third.waited();
         drop(first);
-        assert_eq!(receiver.recv_timeout(Duration::from_secs(20)), Ok(None));
-        waiting.join().unwrap();
+        assert_eq!(third.recv_timeout(Duration::from_secs(20)), Ok(Err(ENDED.to_string())));
+        // 00 was told: its entry is searched to its end, whenever it is taken, and the next one is not known
+        assert_eq!(second.tunnel.entry(), Some(&[0x00][..]));
+        second.run_to(|_| false);
+        assert_eq!((entries.done(), entries.count()), (1, None));
+        assert!(second.tunnel.waiting());
+        assert_eq!(second.tunnel.wait().unwrap_err().to_string(), ENDED);
+        assert!(second.tunnel.waiting() && second.tunnel.current().is_none());
+        fs::remove_dir_all(cfg.workdir).unwrap();
     }
 
     /// Not a CPU: every byte is an instruction of its own, so each one is one more byte before any other.
@@ -257,9 +452,10 @@ mod tests {
             scores.lines().skip(1).all(|line| line.ends_with(",100.0,yes")),
             "{scores}"
         );
-        // the worker ends there, and who waited for it has nothing to run
+        // the worker ends there, and who waited for it will have nothing to run
         drop(tunnel);
-        assert_eq!(Tunnel::from_entries(&cfg, entries, 1).current(), None);
+        let mut waiting = Tunnel::from_entries(&cfg, entries, 1);
+        assert!(waiting.waiting() && waiting.wait().is_err());
         fs::remove_dir_all(cfg.workdir).unwrap();
     }
 

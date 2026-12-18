@@ -7,7 +7,7 @@
 //!     VMSIFTER_PYTHON=/path/to/python cargo test --release --test tunnel -- --ignored --nocapture
 
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Output};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -227,8 +227,8 @@ fn same_as_python() {
     }
 }
 
-/// A whole search with the disassembler, 32-bit unless `args` say otherwise: its workdir.
-fn disasm_run(test: &str, jobs: usize, args: &[&str]) -> PathBuf {
+/// A search with the disassembler, 32-bit unless `args` say otherwise: its workdir, and how it ended.
+fn disasm_output(test: &str, jobs: usize, args: &[&str]) -> (PathBuf, Output) {
     let workdir = env::temp_dir().join(format!("vmsifter-test-{test}-{jobs}-{}", process::id()));
     let output = Command::new(VMSIFTER)
         .args(["-i", "DISASM", "-m", "TUNNEL", "--jobs", &jobs.to_string(), "--workdir"])
@@ -236,6 +236,12 @@ fn disasm_run(test: &str, jobs: usize, args: &[&str]) -> PathBuf {
         .args(args)
         .output()
         .unwrap();
+    (workdir, output)
+}
+
+/// A whole search with the disassembler: its workdir.
+fn disasm_run(test: &str, jobs: usize, args: &[&str]) -> PathBuf {
+    let (workdir, output) = disasm_output(test, jobs, args);
     assert!(
         output.status.success(),
         "{test}, {jobs} workers: {}",
@@ -331,19 +337,58 @@ fn a_list_of_prefixes_given_is_used_without_a_discovery() {
     fs::remove_dir_all(workdir).unwrap();
 }
 
-/// Worker 0 stopped by `--max-insn` inside its discovery: nobody will have the prefixes.
+/// Worker 0 stopped by `--max-insn` inside its discovery, before any byte has its score: nobody
+/// will have the prefixes, and the workers that wait for them have not done what was asked.
 #[test]
-fn workers_give_up_when_worker_0_ends_before_the_end_of_the_discovery() {
-    let workdir = disasm_run("discovery-cut", 3, &["--max-insn", "1000"]);
+fn the_run_fails_when_worker_0_ends_before_the_end_of_the_discovery() {
+    let (workdir, output) = disasm_output("discovery-cut", 3, &["--max-insn", "100"]);
+    let printed = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(printed.contains("Worker 0 fuzzing complete: 100 insn, "), "{printed}");
+    for id in 1..3 {
+        let failed = format!("Worker {id} failed: Tunnel: worker 0 ended before the end of its prefix discovery\n");
+        assert!(printed.contains(&failed), "{printed}");
+    }
+    assert!(printed.ends_with("vmsifter: 2 worker(s) failed\n"), "{printed}");
     assert!(!workdir.join("prefix_scores.csv").exists());
     for id in 0..3 {
         let log = fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
-        assert!(log.contains("Fuzzing complete.") && !log.contains("Entry"), "{log}");
+        // who waited said so, and is not reported complete
+        assert_eq!(
+            log.contains("\nWaiting for the prefix discovery of worker 0\n"),
+            id != 0,
+            "{log}"
+        );
+        assert_eq!(log.contains("Fuzzing complete."), id == 0, "{log}");
+        assert!(!log.contains("ntry "), "{log}");
         // the discovery logs no result, and there was no campaign
         for file in ["results", "invalid_instructions"] {
             assert_eq!(lines(&workdir.join(format!("{file}_{id}.csv"))).len(), 1);
         }
     }
+    fs::remove_dir_all(workdir).unwrap();
+}
+
+/// With no prefix asked for, an opcode is searched as soon as worker 0 has told it from a prefix:
+/// here its discovery never ends, stopped by `--max-insn` after a few bytes.
+#[test]
+fn an_opcode_is_searched_before_the_end_of_the_discovery() {
+    let (workdir, output) = disasm_output("discovery-early", 2, &["--max-insn", "5000"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!workdir.join("prefix_scores.csv").exists());
+    let log = |id: usize| fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
+    assert!(!log(0).contains("Prefix discovery: "), "{}", log(0));
+    // the first entry, larger than what the worker was left to run
+    assert!(
+        log(1).contains("\nUnfinished entry 00: 5000 executions, "),
+        "{}",
+        log(1)
+    );
+    let rows = lines(&workdir.join("results_1.csv"));
+    assert!(
+        rows.len() > 1_000 && rows.iter().skip(1).all(|row| row.starts_with("00")),
+        "{rows:?}"
+    );
     fs::remove_dir_all(workdir).unwrap();
 }
 

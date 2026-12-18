@@ -170,9 +170,11 @@ fn a_tunnel_no_worker_can_start_creates_no_vm() {
     let calls = xl_calls(&host);
     assert!(!calls.iter().any(|call| call.starts_with("xl create")), "{calls:?}");
 
-    // entries have their prefixes: every worker can start behind one
+    // entries have their prefixes: every worker can start behind one. The prefix is given:
+    // stopped that early, worker 0 would not have found it, and the other worker would fail
     let output = common::vmsifter(&host)
         .args(["-m", "TUNNEL", "--jobs", "2", "--max-insn", "10"])
+        .args(["--prefix", "[0x26]"])
         .args(behind_a_prefix)
         .output()
         .unwrap();

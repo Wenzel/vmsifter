@@ -39,6 +39,15 @@ pub trait Fuzzer: Send {
     fn report(&mut self) -> Option<String> {
         None
     }
+    /// `current` has nothing to run before another worker has found what it depends on.
+    fn waiting(&self) -> bool {
+        false
+    }
+    /// Block until it has, or until it is known to have nothing left to run. An error when
+    /// the other worker ended first.
+    fn wait(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Where the search is, for the log.
     fn progress(&self) -> String {
         // the bytes, padded to the 15 of the longest x86 instruction
