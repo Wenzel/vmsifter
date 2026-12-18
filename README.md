@@ -144,7 +144,10 @@ searches every instruction starting with its entry before it takes the next one.
 do not depend on the number of workers: same rows, in another order and in other files (see
 [Comparing results](#comparing-results)). More jobs than entries is fine. A prefix alone and
 instructions with more prefixes than `--max-prefix-count` are not run. Each worker log has one
-line per finished entry: the entry, its executions and its seconds.
+line per finished entry: the entry, its executions and its seconds
+(`Entry 660f: 1179524 executions, 138.768 s`). A worker stopped before the end of its entry
+(`--max-insn`, CTRL-C, injector gone) ends with a line `Unfinished entry ...`, so the lines of
+a log always add up to the executions of its worker.
 
 Not done yet: in 64-bit mode the REX bytes `40` to `4f` are not in the prefix list, so each is
 an entry that practically never ends. This waits for the discovery of the prefixes

@@ -283,7 +283,7 @@ fn draw(
         // has left unfinished.
         let searched = workers
             .iter()
-            .filter(|worker| worker.end.is_none() || !worker.entry.is_empty())
+            .filter(|worker| worker.end.is_none() || worker.entry.is_some())
             .count() as u64;
         let done = taken.min(total).saturating_sub(searched);
         let width = space.width.saturating_sub(2) as usize;
@@ -354,6 +354,7 @@ fn draw(
                 Some(_) => worker
                     .entry
                     .iter()
+                    .flatten()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<Vec<_>>()
                     .join(" ")
@@ -480,7 +481,7 @@ mod tests {
             range: "2940 entries".to_string(),
             nb_insn: 1_000,
             insn: insn.to_vec(),
-            entry: entry.to_vec(),
+            entry: Some(entry.to_vec()),
             updated: Some(Instant::now()),
             ..Default::default()
         }

@@ -23,8 +23,8 @@ pub struct Snapshot {
     /// The instruction being run, and the byte of it the search is moving.
     pub insn: Vec<u8>,
     pub marker: Option<usize>,
-    /// The entry being searched, empty when the worker has none: another search space, or the list is over.
-    pub entry: Vec<u8>,
+    /// The entry being searched, `None` when the worker has none: another search space, or the list is over.
+    pub entry: Option<Vec<u8>>,
     /// Executions per second since the previous snapshot.
     pub speed: u64,
     pub general: BTreeMap<String, u64>,
@@ -63,6 +63,15 @@ impl Stats {
     }
 }
 
+/// A line of the log for an entry: `Entry 660f: 1179524 executions, 0.707 s`
+fn entry_line(what: &str, entry: &[u8], executions: u64, since: Instant) -> String {
+    format!(
+        "{what} {}: {executions} executions, {:.3} s",
+        hex(entry),
+        since.elapsed().as_secs_f64()
+    )
+}
+
 /// Feed the injector with the fuzzer's instructions until the fuzzer is done, the
 /// injector is gone, `cfg.max_insn` is reached or `stop` is set.
 /// Logs to `worker_{id}.log`, results go to the CSV files of the worker.
@@ -83,12 +92,16 @@ pub fn run(
     };
 
     writeln!(log, "Fuzzing range: {}", fuzzer.range_str())?;
+    // the entry being searched, the executions of the worker before it and when it was taken
+    let mut entry = fuzzer.entry().map(<[u8]>::to_vec);
+    let mut before_entry = 0;
     {
         let mut snapshot = status.lock().unwrap();
         snapshot.range = fuzzer.range_str();
-        snapshot.entry = fuzzer.entry().unwrap_or_default().to_vec();
+        snapshot.entry.clone_from(&entry);
     }
     let begin = Instant::now();
+    let mut entry_begin = begin;
     let mut refresh_begin = begin;
     let mut published = begin;
     let mut injector_gone = false;
@@ -112,8 +125,7 @@ pub fn run(
                 snapshot.insn.clear();
                 snapshot.insn.extend_from_slice(insn);
                 snapshot.marker = fuzzer.marker();
-                snapshot.entry.clear();
-                snapshot.entry.extend_from_slice(fuzzer.entry().unwrap_or_default());
+                snapshot.entry.clone_from(&entry);
                 snapshot.general.clone_from(&stats.general);
                 published = Instant::now();
                 snapshot.updated = Some(published);
@@ -145,18 +157,29 @@ pub fn run(
             }
             *stats.general.entry(res.type_str()).or_default() += 1;
             fuzzer.feedback(&res, &mut csv)?;
-            if let Some(line) = fuzzer.finished() {
-                writeln!(log, "{line}")?;
+            if fuzzer.entry() != entry.as_deref() {
+                if let Some(finished) = &entry {
+                    let line = entry_line("Entry", finished, index - before_entry, entry_begin);
+                    writeln!(log, "{line}")?;
+                }
+                entry = fuzzer.entry().map(<[u8]>::to_vec);
+                before_entry = index;
+                entry_begin = Instant::now();
             }
         }
         Ok(())
     };
     let outcome = fuzz();
+    // an entry cut short has its line as well: the lines add up to the executions of the worker
+    if let Some(unfinished) = &entry {
+        let line = entry_line("Unfinished entry", unfinished, stats.nb_insn - before_entry, entry_begin);
+        writeln!(log, "{line}")?;
+    }
     {
         let mut snapshot = status.lock().unwrap();
         snapshot.nb_insn = stats.nb_insn;
         snapshot.general.clone_from(&stats.general);
-        snapshot.entry = fuzzer.entry().unwrap_or_default().to_vec();
+        snapshot.entry = entry;
         snapshot.end = Some(match &outcome {
             Err(e) => End::Failed(e.to_string()),
             Ok(()) if injector_gone => End::InjectorGone,
@@ -214,10 +237,10 @@ mod tests {
             (snapshot.end.clone(), snapshot.entry.clone())
         };
         // 0f alone is incomplete: the search of this entry goes on
-        assert_eq!(end(&["--max-insn", "1"]), (Some(End::MaxInsn), vec![0x0F]));
+        assert_eq!(end(&["--max-insn", "1"]), (Some(End::MaxInsn), Some(vec![0x0F])));
         // one byte and no more: each entry is one execution
-        assert_eq!(end(&["--insn-buf-size", "1"]), (Some(End::Complete), vec![]));
-        assert_eq!(end(&["--tunnel-fixed-split", "--max-insn", "1"]).1, vec![]);
+        assert_eq!(end(&["--insn-buf-size", "1"]), (Some(End::Complete), None));
+        assert_eq!(end(&["--tunnel-fixed-split", "--max-insn", "1"]).1, None);
         fs::remove_dir_all(dir).unwrap();
     }
 }

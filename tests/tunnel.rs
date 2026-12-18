@@ -313,9 +313,10 @@ fn no_instruction_is_a_prefix_alone_or_has_too_many() {
     fs::remove_dir_all(host).unwrap();
 }
 
-/// A whole search by 3 workers, up to 1 prefix out of `26` and `66`: the fake host, what
-/// `vmsifter` printed, and the entry lines of the worker logs as (entry, executions).
-fn entry_lines(test: &str, args: &[&str]) -> (PathBuf, String, Vec<(String, u64)>) {
+/// A search by 3 workers, up to 1 prefix out of `26` and `66`: the fake host, what `vmsifter`
+/// printed, and the entry lines of the worker logs as (entry, executions), those of the
+/// finished entries then those of the unfinished ones.
+fn entry_lines(test: &str, args: &[&str]) -> (PathBuf, String, [Vec<(String, u64)>; 2]) {
     let host = fake_host(test);
     let output = common::vmsifter(&host)
         .args(["-m", "TUNNEL", "--jobs", "3", "--max-prefix-count", "1"])
@@ -328,22 +329,24 @@ fn entry_lines(test: &str, args: &[&str]) -> (PathBuf, String, Vec<(String, u64)
         .unwrap();
     let printed = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(output.status.success(), "{printed}");
-    let mut entries = vec![];
+    let mut entries = [vec![], vec![]];
     for id in 0..3 {
         let log = fs::read_to_string(host.join(format!("workdir/worker_{id}.log"))).unwrap();
         assert!(log.contains("Fuzzing complete."), "{log}");
-        // "Entry 660f: 1179524 executions, 0.707 s"
-        for line in log.lines().filter(|line| line.starts_with("Entry")) {
-            let fields: Vec<&str> = line.split(' ').collect();
-            let ["Entry", entry, executions, "executions,", seconds, "s"] = fields[..] else {
-                panic!("{line}")
-            };
-            let decimals = seconds.split_once('.').expect(line).1;
-            assert!(decimals.len() == 3 && seconds.parse::<f64>().is_ok(), "{line}");
-            entries.push((
-                entry.strip_suffix(':').expect(line).to_string(),
-                executions.parse().expect(line),
-            ));
+        // "Entry 660f: 1179524 executions, 0.707 s", "Unfinished entry 0f: 12 executions, 0.001 s"
+        for (entries, what) in entries.iter_mut().zip(["Entry ", "Unfinished entry "]) {
+            for line in log.lines().filter_map(|line| line.strip_prefix(what)) {
+                let fields: Vec<&str> = line.split(' ').collect();
+                let [entry, executions, "executions,", seconds, "s"] = fields[..] else {
+                    panic!("{line}")
+                };
+                let decimals = seconds.split_once('.').expect(line).1;
+                assert!(decimals.len() == 3 && seconds.parse::<f64>().is_ok(), "{line}");
+                entries.push((
+                    entry.strip_suffix(':').expect(line).to_string(),
+                    executions.parse().expect(line),
+                ));
+            }
         }
     }
     (host, printed, entries)
@@ -351,7 +354,8 @@ fn entry_lines(test: &str, args: &[&str]) -> (PathBuf, String, Vec<(String, u64)
 
 #[test]
 fn each_finished_entry_is_a_line_of_a_worker_log() {
-    let (host, _, lines) = entry_lines("tunnel-entry-lines", &[]);
+    let (host, _, [lines, unfinished]) = entry_lines("tunnel-entry-lines", &[]);
+    assert!(unfinished.is_empty(), "{unfinished:?}");
     let mut logged: Vec<&str> = lines.iter().map(|(entry, _)| entry.as_str()).collect();
     logged.sort_unstable();
     // each of the 254 opcodes, with no prefix and behind each of the 2: once, whoever searched it
@@ -368,7 +372,7 @@ fn each_finished_entry_is_a_line_of_a_worker_log() {
 
 #[test]
 fn the_executions_of_the_entry_lines_add_up_to_those_of_the_campaign() {
-    let (host, printed, lines) = entry_lines("tunnel-entry-sum", &[]);
+    let (host, printed, [lines, _]) = entry_lines("tunnel-entry-sum", &[]);
     let logged: u64 = lines.iter().map(|(_, executions)| executions).sum();
     // "Worker 0 fuzzing complete: 1234 insn, 5678 insn/sec": worker::Stats
     let reported: u64 = printed
@@ -388,10 +392,24 @@ fn the_executions_of_the_entry_lines_add_up_to_those_of_the_campaign() {
     fs::remove_dir_all(host).unwrap();
 }
 
+/// A worker stopped before the end of its entry, here by `--max-insn`, says how far it went:
+/// no execution is missing from the lines.
+#[test]
+fn an_entry_cut_short_is_a_line_of_another_kind() {
+    // 750 executions for 762 entries: each worker is stopped on one
+    let (host, _, [finished, unfinished]) = entry_lines("tunnel-entry-cut", &["--max-insn", "250"]);
+    assert_eq!(unfinished.len(), 3, "{unfinished:?}");
+    let executions = |lines: &[(String, u64)]| lines.iter().map(|(_, executions)| executions).sum::<u64>();
+    assert!(executions(&finished) > 0, "{finished:?}");
+    assert_eq!(executions(&finished) + executions(&unfinished), 750);
+    assert!(unfinished.iter().all(|cut| finished.iter().all(|done| done.0 != cut.0)));
+    fs::remove_dir_all(host).unwrap();
+}
+
 #[test]
 fn no_entry_line_with_the_fixed_split() {
     let (host, _, lines) = entry_lines("tunnel-entry-fixed", &["--tunnel-fixed-split"]);
-    assert!(lines.is_empty(), "{lines:?}");
+    assert!(lines.concat().is_empty(), "{lines:?}");
     fs::remove_dir_all(host).unwrap();
 }
 

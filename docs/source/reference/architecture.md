@@ -31,7 +31,7 @@ Runs the per-CPU instruction execution loop in a thread. Core loop (`worker::run
 3. Feed the result to the fuzzer (`Fuzzer::feedback()`), which logs it to CSV if it is "final" (not a retry) and moves to the next instruction
 4. Repeat until the fuzzer is done, the injector closes the communication, `max_insn` executions are reached or the stop flag is set
 
-Each worker logs to `{workdir}/worker_{id}.log` (search range, current instruction and speed every `refresh_frequency` executions, one line per finished tunnel entry with the entry, its executions and its seconds, final statistics) and returns `worker::Stats` on completion containing execution count, `exit-type` distribution, and execution speed.
+Each worker logs to `{workdir}/worker_{id}.log` (search range, current instruction and speed every `refresh_frequency` executions, one line per finished tunnel entry with the entry, its executions and its seconds, a last one starting with `Unfinished entry` when the worker is stopped before the end of its entry, so that these lines add up to the executions of the worker, final statistics) and returns `worker::Stats` on completion containing execution count, `exit-type` distribution, and execution speed.
 
 ### Injectors
 
