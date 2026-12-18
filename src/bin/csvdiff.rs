@@ -11,6 +11,7 @@
 //! - the performance counters: mismatches are counted per counter;
 //! - the order of the registers in reg-delta (the Python version has no fixed one);
 //! - `insn_info` on I/O exits (vmexit:30), where the CPU leaves most of its bits undefined;
+//! - `cpu_len` on hardware exceptions, where the CPU leaves the instruction length undefined;
 //! - the values RDTSC, RDTSCP, RDRAND and RDSEED leave in the registers.
 //!
 //! Exit status: 0 same, 1 different, 2 cannot compare.
@@ -45,8 +46,9 @@ fn sorted_tokens(field: &str) -> Vec<&str> {
     tokens
 }
 
-fn without_insn_info(misc: &str) -> impl Iterator<Item = &str> {
-    misc.split(' ').filter(|token| !token.starts_with("insn_info:"))
+/// The tokens of a misc field, but the one of this key.
+fn without<'a>(misc: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
+    misc.split(' ').filter(move |token| !token.starts_with(key))
 }
 
 /// An instruction that reads the time or a random number: what it leaves in the registers
@@ -105,6 +107,7 @@ fn run(path_a: &str, path_b: &str) -> io::Result<bool> {
     // per column: rows that differ, or for the counters, rows where they do not match
     let mut by_column = [0u64; COLUMNS.len()];
     let mut insn_info_ignored = 0u64;
+    let mut cpu_len_ignored = 0u64;
     let mut time_or_random_ignored = 0u64;
     let mut line = 1u64;
     loop {
@@ -149,8 +152,17 @@ fn run(path_a: &str, path_b: &str) -> io::Result<bool> {
                 {
                     time_or_random_ignored += 1
                 }
-                "misc" if fields_a[2] == "vmexit:30" && without_insn_info(field_a).eq(without_insn_info(field_b)) => {
+                "misc"
+                    if fields_a[2] == "vmexit:30"
+                        && without(field_a, "insn_info:").eq(without(field_b, "insn_info:")) =>
+                {
                     insn_info_ignored += 1
+                }
+                "misc"
+                    if fields_a[2].contains("interrupt_type:hw_exc")
+                        && without(field_a, "cpu_len:").eq(without(field_b, "cpu_len:")) =>
+                {
+                    cpu_len_ignored += 1
                 }
                 name if name.starts_with("pfct") => by_column[column] += 1,
                 _ => {
@@ -175,6 +187,9 @@ fn run(path_a: &str, path_b: &str) -> io::Result<bool> {
     }
     if insn_info_ignored != 0 {
         println!("  insn_info of I/O exits: {insn_info_ignored} rows not matching, ignored");
+    }
+    if cpu_len_ignored != 0 {
+        println!("  cpu_len of hardware exceptions: {cpu_len_ignored} rows not matching, ignored");
     }
     if time_or_random_ignored != 0 {
         println!("  registers of RDTSC, RDTSCP, RDRAND, RDSEED: {time_or_random_ignored} rows not matching, ignored");

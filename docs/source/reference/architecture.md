@@ -382,7 +382,7 @@ Examples of `exit-type`: `vmexit:37`, `vmexit:48 ept:x`, `vmexit:0 interrupt_typ
 
 The workdir also receives `worker_{id}.log` per worker, `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` and `parent_vm.cfg`.
 
-`csvdiff` (`src/bin/csvdiff.rs`) compares two results files row by row, ignoring the performance counters, the order of the registers in `reg-delta`, `insn_info` on I/O exits and the values `RDTSC`, `RDTSCP`, `RDRAND` and `RDSEED` leave in the registers.
+`csvdiff` (`src/bin/csvdiff.rs`) compares two results files row by row, ignoring the performance counters, the order of the registers in `reg-delta`, `insn_info` on I/O exits, `cpu_len` on hardware exceptions and the values `RDTSC`, `RDTSCP`, `RDRAND` and `RDSEED` leave in the registers.
 
 ## Data Flow
 
