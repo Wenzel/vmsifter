@@ -171,16 +171,10 @@ pub struct Config {
     #[arg(long, env = "VMSIFTER_X86__EXEC_MODE", default_value = "32")]
     pub exec_mode: ExecMode,
 
-    /// Prefix bytes: lock, repne, rep, cs, ss, ds, es, fs, gs, data, addr
-    // REX (0x40-0x4f) is not in the list in 64-bit mode: the Python version this was compared with
-    // ignored its x86.prefix_64 setting. With dynaconf 3.3 it stopped doing so, and skips the REX
-    // instructions a tunnel explores here.
-    #[arg(
-        long,
-        env = "VMSIFTER_X86__PREFIX",
-        default_value = "[0xf0, 0xf2, 0xf3, 0x2e, 0x36, 0x3e, 0x26, 0x64, 0x65, 0x66, 0x67]"
-    )]
-    pub prefix: PrefixList,
+    /// Prefix bytes [default: the tunnel fuzzer finds those of the CPU; the CSV fuzzer and
+    /// --tunnel-fixed-split use lock, repne, rep, cs, ss, ds, es, fs, gs, data, addr]
+    #[arg(long, env = "VMSIFTER_X86__PREFIX")]
+    pub prefix: Option<PrefixList>,
 
     /// Tunnel fuzzer: decimals of the completion rate in the worker log, and with
     /// --tunnel-fixed-split the leading bytes it is computed on
@@ -217,6 +211,12 @@ pub struct Config {
     pub fpu_emulation: bool,
 }
 
+/// The prefixes of the manual, sorted: es, cs, ss, ds, fs, gs, data, addr, lock, repne, rep.
+// REX (0x40-0x4f) is not in the list in 64-bit mode: the Python version this was compared with
+// ignored its x86.prefix_64 setting. With dynaconf 3.3 it stopped doing so, and skips the REX
+// instructions its tunnel explored.
+pub const MANUAL_PREFIXES: [u8; 11] = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3];
+
 /// Prefix bytes, sorted. Written as a list: `[0xf0, 102]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrefixList(pub Vec<u8>);
@@ -241,6 +241,12 @@ impl FromStr for PrefixList {
 }
 
 impl Config {
+    /// The prefixes given, those of the manual otherwise: what the CSV fuzzer and the fixed
+    /// split of the tunnel use.
+    pub fn prefixes(&self) -> &[u8] {
+        self.prefix.as_ref().map_or(&MANUAL_PREFIXES, |list| &list.0)
+    }
+
     pub fn xl_config(&self) -> &str {
         self.xl_config.as_deref().unwrap_or(match self.exec_mode {
             ExecMode::Legacy => "hvm32",

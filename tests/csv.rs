@@ -114,6 +114,39 @@ fn bad_input_fails_the_run() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The prefixes of a tunnel are found by running instructions; those of a replay are still the 11 of the manual.
+#[test]
+fn prefixes_are_those_of_the_manual_unless_given() {
+    let dir = tmp("manual-prefixes");
+    let input = dir.join("in.csv");
+    fs::write(&input, "insn\r\n90\r\n").unwrap();
+    let behind_one = ["--min-prefix-count", "1", "--max-prefix-count", "1"];
+    let replayed = |test: &str, args: &[&str]| {
+        let out = dir.join(test);
+        assert!(replay(&out, &input, &[&behind_one[..], args].concat()).status.success());
+        assert!(!out.join("prefix_scores.csv").exists());
+        let mut insns = vec![];
+        for file in ["results_0.csv", "invalid_instructions_0.csv"] {
+            let csv = fs::read_to_string(out.join(file)).unwrap();
+            insns.extend(
+                csv.lines()
+                    .skip(1)
+                    .map(|row| row.split(',').next().unwrap().to_string()),
+            );
+        }
+        insns.sort_unstable();
+        insns
+    };
+    assert_eq!(
+        replayed("manual", &[]),
+        ["2690", "2e90", "3690", "3e90", "6490", "6590", "6690", "6790", "f090", "f290", "f390"]
+    );
+    // 64-bit as well: no REX byte
+    assert_eq!(replayed("manual-64", &["--exec-mode", "64"]).len(), 11);
+    assert_eq!(replayed("given", &["--prefix", "[0x48]"]), ["4890"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 mod common;
 
 /// Both versions replay the same file against `dummy-injector`:

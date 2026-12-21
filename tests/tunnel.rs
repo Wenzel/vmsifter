@@ -7,8 +7,9 @@
 //!     VMSIFTER_PYTHON=/path/to/python cargo test --release --test tunnel -- --ignored --nocapture
 
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::{env, fs};
+use std::process::{self, Command, Output};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 mod common;
 use common::{fake_host, lines, Differential, VMSIFTER};
@@ -226,8 +227,8 @@ fn same_as_python() {
     }
 }
 
-/// The rows of a whole search with the disassembler, 32-bit, sorted: whatever worker logged them.
-fn disasm_rows(test: &str, jobs: usize, args: &[&str]) -> Vec<String> {
+/// A search with the disassembler, 32-bit unless `args` say otherwise: its workdir, and how it ended.
+fn disasm_output(test: &str, jobs: usize, args: &[&str]) -> (PathBuf, Output) {
     let workdir = env::temp_dir().join(format!("vmsifter-test-{test}-{jobs}-{}", process::id()));
     let output = Command::new(VMSIFTER)
         .args(["-i", "DISASM", "-m", "TUNNEL", "--jobs", &jobs.to_string(), "--workdir"])
@@ -235,11 +236,23 @@ fn disasm_rows(test: &str, jobs: usize, args: &[&str]) -> Vec<String> {
         .args(args)
         .output()
         .unwrap();
+    (workdir, output)
+}
+
+/// A whole search with the disassembler: its workdir.
+fn disasm_run(test: &str, jobs: usize, args: &[&str]) -> PathBuf {
+    let (workdir, output) = disasm_output(test, jobs, args);
     assert!(
         output.status.success(),
         "{test}, {jobs} workers: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    workdir
+}
+
+/// The rows of such a search, sorted: whatever worker logged them.
+fn disasm_rows(test: &str, jobs: usize, args: &[&str]) -> Vec<String> {
+    let workdir = disasm_run(test, jobs, args);
     let mut rows = vec![];
     for id in 0..jobs {
         let log = fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
@@ -269,6 +282,205 @@ fn same_rows_whatever_the_number_of_workers() {
             assert!(disasm_rows(test, jobs, args) == alone, "{test}: {jobs} workers");
         }
     }
+}
+
+/// The line of the discovery in the log of worker 0, the only one to have it.
+fn discovery_line(workdir: &Path) -> String {
+    let log = fs::read_to_string(workdir.join("worker_0.log")).unwrap();
+    let mut found = log.lines().filter(|line| line.starts_with("Prefix discovery: "));
+    let line = found.next().expect(&log).to_string();
+    assert_eq!(found.next(), None, "{log}");
+    assert!(!fs::read_to_string(workdir.join("worker_1.log"))
+        .unwrap()
+        .contains("Prefix discovery"));
+    line
+}
+
+#[test]
+fn the_log_says_what_prefixes_were_found_and_when_they_are_left_out() {
+    // "Prefix discovery: 11 prefix(es) found (26 2e ...), 122759 executions, 0.016 s; left out of ..."
+    const FOUND: &str = "Prefix discovery: 11 prefix(es) found (26 2e 36 3e 64 65 66 67 f0 f2 f3), ";
+    // a short buffer: the whole search takes seconds
+    let workdir = disasm_run("discovery-left-out", 2, &["--insn-buf-size", "4"]);
+    let line = discovery_line(&workdir);
+    assert!(line.starts_with(FOUND), "{line}");
+    assert!(
+        line.ends_with(" s; left out of the campaign: MAX_PREFIX_COUNT is 0"),
+        "{line}"
+    );
+    // the scores are with the results: a header, and one line per byte
+    assert_eq!(lines(&workdir.join("prefix_scores.csv")).len(), 257);
+    fs::remove_dir_all(workdir).unwrap();
+
+    let args = ["--insn-buf-size", "4", "--max-prefix-count", "1"];
+    let workdir = disasm_run("discovery-searched", 2, &args);
+    let line = discovery_line(&workdir);
+    assert!(line.starts_with(FOUND) && line.ends_with(" s"), "{line}");
+    fs::remove_dir_all(workdir).unwrap();
+}
+
+#[test]
+fn a_list_of_prefixes_given_is_used_without_a_discovery() {
+    // es and data only: lock, f0, is one of the 254 opcodes
+    let args = ["--insn-buf-size", "3", "--prefix", "[0x26, 0x66]"];
+    let workdir = disasm_run("prefix-given", 2, &args);
+    assert!(!workdir.join("prefix_scores.csv").exists());
+    let logs: Vec<String> = (0..2)
+        .map(|id| fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap())
+        .collect();
+    for log in &logs {
+        // from its first line, the worker has the list
+        assert!(log.starts_with("Fuzzing range: 254 entries\n"), "{log}");
+        assert!(!log.contains("Prefix discovery"), "{log}");
+    }
+    assert!(logs.concat().contains("\nEntry f0: "), "{logs:?}");
+    fs::remove_dir_all(workdir).unwrap();
+}
+
+/// Worker 0 stopped by `--max-insn` inside its discovery, before any byte has its score: nobody
+/// will have the prefixes, and the workers that wait for them have not done what was asked.
+#[test]
+fn the_run_fails_when_worker_0_ends_before_the_end_of_the_discovery() {
+    let (workdir, output) = disasm_output("discovery-cut", 3, &["--max-insn", "100"]);
+    let printed = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(printed.contains("Worker 0 fuzzing complete: 100 insn, "), "{printed}");
+    for id in 1..3 {
+        let failed = format!("Worker {id} failed: Tunnel: worker 0 ended before the end of its prefix discovery\n");
+        assert!(printed.contains(&failed), "{printed}");
+    }
+    assert!(printed.ends_with("vmsifter: 2 worker(s) failed\n"), "{printed}");
+    assert!(!workdir.join("prefix_scores.csv").exists());
+    for id in 0..3 {
+        let log = fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
+        // who waited said so, and is not reported complete
+        assert_eq!(
+            log.contains("\nWaiting for the prefix discovery of worker 0\n"),
+            id != 0,
+            "{log}"
+        );
+        assert_eq!(log.contains("Fuzzing complete."), id == 0, "{log}");
+        assert!(!log.contains("ntry "), "{log}");
+        // the discovery logs no result, and there was no campaign
+        for file in ["results", "invalid_instructions"] {
+            assert_eq!(lines(&workdir.join(format!("{file}_{id}.csv"))).len(), 1);
+        }
+    }
+    fs::remove_dir_all(workdir).unwrap();
+}
+
+/// With no prefix asked for, an opcode is searched as soon as worker 0 has told it from a prefix:
+/// here its discovery never ends, stopped by `--max-insn` after a few bytes.
+#[test]
+fn an_opcode_is_searched_before_the_end_of_the_discovery() {
+    let (workdir, output) = disasm_output("discovery-early", 2, &["--max-insn", "5000"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!workdir.join("prefix_scores.csv").exists());
+    let log = |id: usize| fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
+    assert!(!log(0).contains("Prefix discovery: "), "{}", log(0));
+    // the first entry, larger than what the worker was left to run
+    assert!(
+        log(1).contains("\nUnfinished entry 00: 5000 executions, "),
+        "{}",
+        log(1)
+    );
+    let rows = lines(&workdir.join("results_1.csv"));
+    assert!(
+        rows.len() > 1_000 && rows.iter().skip(1).all(|row| row.starts_with("00")),
+        "{rows:?}"
+    );
+    fs::remove_dir_all(workdir).unwrap();
+}
+
+/// Worker 0 waits for the result of the first instruction of its discovery, the others for
+/// worker 0: the run still ends when it is stopped.
+#[test]
+fn sigint_ends_a_run_whose_workers_wait_for_the_discovery() {
+    let host = fake_host("tunnel-discovery-sigint");
+    let mut child = common::vmsifter(&host)
+        .args(["-m", "TUNNEL", "--jobs", "3"])
+        .env("FAKE_MAX_CPU_ID", "4")
+        .env("DUMMY_INJECTOR_STALL", "exec")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !host.join("workdir/worker_0.log").exists() {
+        assert!(Instant::now() < deadline, "worker 0 did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(child.wait().unwrap().success());
+    let log = |id: usize| fs::read_to_string(host.join(format!("workdir/worker_{id}.log"))).unwrap();
+    assert!(
+        log(0).contains("[1]Stopped while waiting for the injector"),
+        "{}",
+        log(0)
+    );
+    // the others never had an instruction to send
+    for id in 1..3 {
+        assert!(!log(id).contains("[1]"), "{}", log(id));
+    }
+    fs::remove_dir_all(host).unwrap();
+}
+
+/// In 64-bit the REX bytes are found as the other prefixes are: none starts an entry of its
+/// own, whose search through the chains of prefixes would not end.
+#[test]
+fn a_64_bit_campaign_ends_with_the_rex_bytes_among_the_prefixes() {
+    // the default campaign, in a buffer of 15 bytes
+    let workdir = disasm_run("default-64", 8, &["--exec-mode", "64"]);
+    let found = discovery_line(&workdir);
+    assert!(
+        found.starts_with(
+            "Prefix discovery: 27 prefix(es) found \
+             (26 2e 36 3e 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 64 65 66 67 f0 f2 f3), "
+        ),
+        "{found}"
+    );
+    for id in 0..8 {
+        let log = fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
+        assert!(log.contains("Fuzzing complete."), "{log}");
+    }
+    fs::remove_dir_all(workdir).unwrap();
+
+    // the rows, in a buffer short enough to compare them
+    let mode = ["--exec-mode", "64", "--insn-buf-size", "4"];
+    let first_byte = |row: &String| u8::from_str_radix(&row[..2], 16).unwrap();
+    let alone = disasm_rows("entries-64", 1, &mode);
+    assert!(alone.len() > 1_000, "{} rows", alone.len());
+    // no prefix unless asked for
+    assert!(!alone.iter().any(|row| (0x40..=0x4F).contains(&first_byte(row))));
+    assert!(disasm_rows("entries-64", 4, &mode) == alone);
+
+    let behind_one = [&mode[..], &["--min-prefix-count", "1", "--max-prefix-count", "1"]].concat();
+    let rows = disasm_rows("entries-64-prefix", 4, &behind_one);
+    // add rax, rax
+    assert!(rows.iter().any(|row| row.starts_with("4801c0,")));
+    let mut prefixes: Vec<u8> = rows.iter().map(first_byte).collect();
+    prefixes.dedup();
+    assert_eq!(prefixes.len(), 27, "{prefixes:x?}");
+}
+
+/// The search of the Python version has no discovery: its prefixes are the 11 of the manual,
+/// and in 64-bit a REX byte is an opcode.
+#[test]
+fn the_fixed_split_keeps_the_prefixes_of_the_manual() {
+    let args = ["--tunnel-fixed-split", "--exec-mode", "64", "--insn-buf-size", "4"];
+    let behind_one = ["--min-prefix-count", "1", "--max-prefix-count", "1"];
+    let workdir = disasm_run("fixed-split-manual", 1, &[&args[..], &behind_one].concat());
+    assert!(!workdir.join("prefix_scores.csv").exists());
+    let log = fs::read_to_string(workdir.join("worker_0.log")).unwrap();
+    assert!(!log.contains("Prefix discovery"), "{log}");
+    let rows = lines(&workdir.join("results_0.csv"));
+    // behind es, the first of them; a REX byte there is not a second prefix, what follows it is searched
+    assert!(rows.iter().skip(1).all(|row| row.starts_with("26")));
+    assert!(rows.iter().any(|row| row.starts_with("26400001,")));
+    fs::remove_dir_all(workdir).unwrap();
 }
 
 #[test]

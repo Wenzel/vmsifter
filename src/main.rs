@@ -105,6 +105,10 @@ fn run(cfg: &Config) -> io::Result<()> {
                 eprintln!("No live view: {e}");
             }
         }
+        // when worker 0 has it, or once the live view has left the terminal
+        if let Some(line) = entries.as_ref().and_then(|entries| entries.discovered(&STOP)) {
+            eprintln!("{line}");
+        }
         workers.into_iter().map(|w| w.join()).collect()
     });
 

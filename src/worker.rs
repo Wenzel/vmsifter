@@ -25,6 +25,8 @@ pub struct Snapshot {
     pub marker: Option<usize>,
     /// The entry being searched, `None` when the worker has none: another search space, or the list is over.
     pub entry: Option<Vec<u8>>,
+    /// Nothing to run before worker 0 has found what the next entry is made of.
+    pub waiting: bool,
     /// Executions per second since the previous snapshot.
     pub speed: u64,
     pub general: BTreeMap<String, u64>,
@@ -104,9 +106,30 @@ pub fn run(
     let mut entry_begin = begin;
     let mut refresh_begin = begin;
     let mut published = begin;
+    // not time spent running instructions: left out of the speed of the worker
+    let mut waited = Duration::ZERO;
     let mut injector_gone = false;
     let mut fuzz = || -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && cfg.max_insn.is_none_or(|max| stats.nb_insn < max) {
+            if let Some(what) = fuzzer.waiting() {
+                writeln!(log, "Waiting for {what}")?;
+                log.flush()?;
+                {
+                    let mut snapshot = status.lock().unwrap();
+                    snapshot.waiting = true;
+                    snapshot.nb_insn = stats.nb_insn;
+                    snapshot.speed = 0;
+                    snapshot.insn.clear();
+                    snapshot.entry = None;
+                    snapshot.general.clone_from(&stats.general);
+                }
+                let waiting = Instant::now();
+                let ended = fuzzer.wait(stop);
+                waited += waiting.elapsed();
+                ended?;
+                entry = fuzzer.entry().map(<[u8]>::to_vec);
+                entry_begin = Instant::now();
+            }
             let Some(insn) = fuzzer.current() else { break };
             stats.nb_insn += 1;
             let index = stats.nb_insn;
@@ -126,6 +149,7 @@ pub fn run(
                 snapshot.insn.extend_from_slice(insn);
                 snapshot.marker = fuzzer.marker();
                 snapshot.entry.clone_from(&entry);
+                snapshot.waiting = false;
                 snapshot.general.clone_from(&stats.general);
                 published = Instant::now();
                 snapshot.updated = Some(published);
@@ -157,6 +181,9 @@ pub fn run(
             }
             *stats.general.entry(res.type_str()).or_default() += 1;
             fuzzer.feedback(&res, &mut csv)?;
+            if let Some(line) = fuzzer.report() {
+                writeln!(log, "{line}")?;
+            }
             if fuzzer.entry() != entry.as_deref() {
                 if let Some(finished) = &entry {
                     let line = entry_line("Entry", finished, index - before_entry, entry_begin);
@@ -188,14 +215,14 @@ pub fn run(
         snapshot.end = Some(match &outcome {
             Err(e) => End::Failed(e.to_string()),
             Ok(()) if injector_gone => End::InjectorGone,
-            Ok(()) if fuzzer.current().is_none() => End::Complete,
+            Ok(()) if fuzzer.current().is_none() && fuzzer.waiting().is_none() => End::Complete,
             Ok(()) if cfg.max_insn.is_some_and(|max| stats.nb_insn >= max) => End::MaxInsn,
             Ok(()) => End::Stopped,
         });
     }
 
     // the statistics and what was logged so far are kept, even after an error
-    stats.total_seconds = begin.elapsed().as_secs_f64();
+    stats.total_seconds = (begin.elapsed() - waited).as_secs_f64();
     match &outcome {
         Ok(()) => writeln!(log, "Fuzzing complete.")?,
         // the rest of the search space is lost: say where a new run has to start from
@@ -214,7 +241,7 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, process};
+    use std::{env, fs, process, thread};
 
     use clap::Parser;
 
@@ -241,10 +268,78 @@ mod tests {
             (snapshot.end.clone(), snapshot.entry.clone())
         };
         // 00 alone is incomplete: the search of this entry goes on
-        assert_eq!(end(&["--max-insn", "1"]), (Some(End::MaxInsn), Some(vec![0x00])));
+        assert_eq!(
+            end(&["--prefix", "[]", "--max-insn", "1"]),
+            (Some(End::MaxInsn), Some(vec![0x00]))
+        );
         // one byte and no more: each entry is one execution
         assert_eq!(end(&["--insn-buf-size", "1"]), (Some(End::Complete), None));
         assert_eq!(end(&["--tunnel-fixed-split", "--max-insn", "1"]).1, None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Worker 1 of a run whose entries all have a prefix: it has nothing to run before the end
+    /// of the discovery of worker 0. Once it has said that it waits, the run is stopped, or
+    /// worker 0 ends: what worker 1 returns, its end and its log.
+    fn waits_for_worker_0(
+        test: &str,
+        stop: &'static AtomicBool,
+        stopped: bool,
+    ) -> (io::Result<Stats>, Option<End>, String) {
+        let dir = env::temp_dir().join(format!("vmsifter-test-worker-{test}-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let args = ["--min-prefix-count", "1", "--max-prefix-count", "1"];
+        let mut cfg = Config::parse_from([&["vmsifter", "--injector-mode", "DISASM"], &args[..]].concat());
+        cfg.workdir = dir.clone();
+        let entries = Entries::shared(&cfg).unwrap();
+        let first = fuzzer::new(&cfg, 0, 0, 2, entries.as_ref()).unwrap();
+        let status = Status::default();
+        let result = thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let mut injector = injector::backend(&cfg, stop).unwrap().injector(1).unwrap();
+                let mut fuzzer = fuzzer::new(&cfg, 0, 1, 2, entries.as_ref()).unwrap();
+                run(1, &cfg, &mut *fuzzer, &mut *injector, stop, &status)
+            });
+            // what the live view shows of it
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !status.lock().unwrap().waiting {
+                assert!(Instant::now() < deadline, "worker 1 does not say that it waits");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let log = fs::read_to_string(dir.join("worker_1.log")).unwrap();
+            assert!(
+                log.ends_with("\nWaiting for the prefix discovery of worker 0\n"),
+                "{log}"
+            );
+            stop.store(stopped, Ordering::Relaxed);
+            // worker 0 does not end when the run is stopped: who waits has seen the flag itself
+            let still_discovering = stopped.then_some(first);
+            let result = worker.join().unwrap();
+            drop(still_discovering);
+            result
+        });
+        let end = status.lock().unwrap().end.clone();
+        let log = fs::read_to_string(dir.join("worker_1.log")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        (result, end, log)
+    }
+
+    #[test]
+    fn a_worker_that_waits_says_so_and_fails_when_worker_0_ends_before_the_end_of_its_discovery() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let (result, end, log) = waits_for_worker_0("waits-fails", &STOP, false);
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "Tunnel: worker 0 ended before the end of its prefix discovery");
+        assert_eq!(end, Some(End::Failed(error)));
+        assert!(!log.contains("Fuzzing complete."), "{log}");
+    }
+
+    /// A worker that waits sees the stop flag, with worker 0 still on its discovery.
+    #[test]
+    fn a_worker_that_waits_is_stopped_with_the_run() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let (result, end, _) = waits_for_worker_0("waits-stopped", &STOP, true);
+        assert_eq!(result.unwrap().nb_insn, 0);
+        assert_eq!(end, Some(End::Stopped));
     }
 }

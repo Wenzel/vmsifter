@@ -276,10 +276,14 @@ fn draw(
     let [run, exit_types] = Layout::horizontal([Constraint::Length(46), Constraint::Fill(1)]).areas(middle);
 
     if let Some(entries) = entries {
-        let (done, total) = (entries.done(), entries.count());
+        let done = entries.done();
         let width = space.width.saturating_sub(2) as usize;
-        let filled = (done as f64 / total as f64 * width as f64) as usize;
-        let title = format!(" Entries · {} / {} ", thousands(done), thousands(total));
+        // how many entries, and what share of them is done, depends on the prefixes worker 0 is finding
+        let (total, filled) = match entries.count() {
+            Some(total) => (thousands(total), (done as f64 / total as f64 * width as f64) as usize),
+            None => ("? (prefix discovery)".to_string(), 0),
+        };
+        let title = format!(" Entries · {} / {total} ", thousands(done));
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 "█".repeat(filled).cyan(),
@@ -313,6 +317,7 @@ fn draw(
     let rows = workers.iter().zip(slots).enumerate().map(|(id, (worker, slot))| {
         let stale = worker.updated.is_none_or(|updated| now - updated > STALE);
         let (state, color) = match &worker.end {
+            None if worker.waiting => ("waiting", Color::Reset),
             None if stale => ("stalled", Color::Red),
             None => ("running", Color::Reset),
             Some(End::Complete) => ("complete", Color::Green),
@@ -564,6 +569,29 @@ mod tests {
         // the only percentages are the shares of the exit types
         assert!(!text.split("Exit types").next().unwrap().contains('%'), "{text}");
         assert!(!under(&lines, " Entries ").contains('%'), "{text}");
+    }
+
+    /// While worker 0 finds the prefixes, a worker with no entry to take yet waits for it, and
+    /// nobody knows how many entries the list has.
+    #[test]
+    fn a_worker_that_waits_for_worker_0_is_not_stalled() {
+        let entries = Entries::shared(&Config::parse_from(["vmsifter"])).unwrap().unwrap();
+        (0..3).for_each(|_| entries.finish());
+        // nothing published for more than a second
+        let waiting = Snapshot {
+            waiting: true,
+            ..Default::default()
+        };
+        let lines = screen(&[waiting], Some(&entries));
+        assert!(first_worker(&lines, "state").starts_with("waiting "), "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(" Entries · 3 / ? (prefix discovery) ")),
+            "{lines:#?}"
+        );
+        let bar = under(&lines, " Entries ");
+        assert_eq!((bar.matches('█').count(), bar.matches('░').count()), (0, 158), "{bar}");
     }
 
     /// A fixed split, RANDOM, CSV, DRIZZLER: the range of each worker, and no bar.
