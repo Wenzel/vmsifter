@@ -6,10 +6,12 @@
 //!
 //!     VMSIFTER_PYTHON=/path/to/python cargo test --release --test tunnel -- --ignored --nocapture
 
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
 use std::{env, fs};
 
 mod common;
-use common::{fake_host, lines, Differential};
+use common::{fake_host, lines, Differential, VMSIFTER};
 
 #[derive(Clone, Copy)]
 struct Scenario {
@@ -224,7 +226,191 @@ fn same_as_python() {
     }
 }
 
-/// Without Python: 3 workers search each their own range, in order, until its end.
+/// The rows of a whole search with the disassembler, 32-bit, sorted: whatever worker logged them.
+fn disasm_rows(test: &str, jobs: usize, args: &[&str]) -> Vec<String> {
+    let workdir = env::temp_dir().join(format!("vmsifter-test-{test}-{jobs}-{}", process::id()));
+    let output = Command::new(VMSIFTER)
+        .args(["-i", "DISASM", "-m", "TUNNEL", "--jobs", &jobs.to_string(), "--workdir"])
+        .arg(&workdir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{test}, {jobs} workers: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut rows = vec![];
+    for id in 0..jobs {
+        let log = fs::read_to_string(workdir.join(format!("worker_{id}.log"))).unwrap();
+        assert!(log.contains("Fuzzing complete."), "{log}");
+        for file in ["results", "invalid_instructions"] {
+            rows.extend(lines(&workdir.join(format!("{file}_{id}.csv"))).into_iter().skip(1));
+        }
+    }
+    rows.sort_unstable();
+    fs::remove_dir_all(workdir).unwrap();
+    rows
+}
+
+/// Each entry is a search of its own, by whichever worker is free: the rows of a run do not
+/// depend on the number of workers.
+#[test]
+fn same_rows_whatever_the_number_of_workers() {
+    for (test, args) in [
+        // short buffers: the whole search takes seconds
+        ("entries-no-prefix", &["--insn-buf-size", "6"][..]),
+        ("entries-prefix", &["--insn-buf-size", "4", "--max-prefix-count", "1"]),
+    ] {
+        let alone = disasm_rows(test, 1, args);
+        assert!(alone.len() > 10_000, "{test}: {} rows", alone.len());
+        for jobs in [4, 8] {
+            // not assert_eq: thousands of rows
+            assert!(disasm_rows(test, jobs, args) == alone, "{test}: {jobs} workers");
+        }
+    }
+}
+
+#[test]
+fn more_workers_than_entries_is_not_an_error() {
+    // every byte is a prefix but fe and ff: 2 entries
+    let prefixes = format!("{:?}", (0x00..=0xFDu8).collect::<Vec<_>>());
+    let args = ["--prefix", &prefixes];
+    let alone = disasm_rows("entries-few", 1, &args);
+    assert!(alone.len() > 100, "{} rows", alone.len());
+    assert!(disasm_rows("entries-few", 8, &args) == alone);
+}
+
+/// `vmsifter` on the fake host for a search by 3 workers, up to 1 prefix out of `26` and `66`,
+/// the instructions sent to each injector written to its trace.
+fn three_workers(host: &Path) -> Command {
+    let mut cmd = common::vmsifter(host);
+    cmd.args(["-m", "TUNNEL", "--jobs", "3", "--max-prefix-count", "1"])
+        .args(["--prefix", "[0x26, 0x66]"])
+        .env("FAKE_MAX_CPU_ID", "4")
+        .env("DUMMY_INJECTOR_MODEL", "hash:11:2")
+        .env("DUMMY_INJECTOR_TRACE", "1");
+    cmd
+}
+
+/// Every instruction run starts with an entry: no more prefixes than asked, then a byte that is not one.
+#[test]
+fn no_instruction_is_a_prefix_alone_or_has_too_many() {
+    let host = fake_host("tunnel-prefixes");
+    let output = three_workers(&host).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut first_bytes = vec![];
+    for pcpu in 2..5 {
+        for insn in lines(&host.join(format!("workdir/injector_{pcpu}.sock.trace"))) {
+            let prefixes = insn
+                .as_bytes()
+                .chunks(2)
+                .take_while(|byte| [b"26", b"66"].contains(&&[byte[0], byte[1]]))
+                .count();
+            assert!(prefixes <= 1 && 2 * prefixes < insn.len(), "{insn}");
+            first_bytes.push(insn[..2 * prefixes + 2].to_string());
+        }
+    }
+    // each of the 254 opcodes, with no prefix and behind each of the 2
+    first_bytes.sort_unstable();
+    first_bytes.dedup();
+    assert_eq!(first_bytes.len(), 3 * 254);
+    fs::remove_dir_all(host).unwrap();
+}
+
+/// The search of `three_workers`: the fake host, what `vmsifter` printed, and the entry lines
+/// of the worker logs as (entry, executions), those of the finished entries then those of the
+/// unfinished ones.
+fn entry_lines(test: &str, args: &[&str]) -> (PathBuf, String, [Vec<(String, u64)>; 2]) {
+    let host = fake_host(test);
+    let output = three_workers(&host).args(args).output().unwrap();
+    let printed = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{printed}");
+    let mut entries = [vec![], vec![]];
+    for id in 0..3 {
+        let log = fs::read_to_string(host.join(format!("workdir/worker_{id}.log"))).unwrap();
+        assert!(log.contains("Fuzzing complete."), "{log}");
+        // "Entry 660f: 1179524 executions, 0.707 s", "Unfinished entry 0f: 12 executions, 0.001 s"
+        for (entries, what) in entries.iter_mut().zip(["Entry ", "Unfinished entry "]) {
+            for line in log.lines().filter_map(|line| line.strip_prefix(what)) {
+                let fields: Vec<&str> = line.split(' ').collect();
+                let [entry, executions, "executions,", seconds, "s"] = fields[..] else {
+                    panic!("{line}")
+                };
+                let decimals = seconds.split_once('.').expect(line).1;
+                assert!(decimals.len() == 3 && seconds.parse::<f64>().is_ok(), "{line}");
+                entries.push((
+                    entry.strip_suffix(':').expect(line).to_string(),
+                    executions.parse().expect(line),
+                ));
+            }
+        }
+    }
+    (host, printed, entries)
+}
+
+#[test]
+fn each_finished_entry_is_a_line_of_a_worker_log() {
+    let (host, _, [lines, unfinished]) = entry_lines("tunnel-entry-lines", &[]);
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+    let mut logged: Vec<&str> = lines.iter().map(|(entry, _)| entry.as_str()).collect();
+    logged.sort_unstable();
+    // each of the 254 opcodes, with no prefix and behind each of the 2: once, whoever searched it
+    let mut entries = vec![];
+    for chain in ["", "26", "66"] {
+        for opcode in (0..=0xFFu8).filter(|opcode| ![0x26, 0x66].contains(opcode)) {
+            entries.push(format!("{chain}{opcode:02x}"));
+        }
+    }
+    entries.sort_unstable();
+    assert_eq!(logged, entries);
+    fs::remove_dir_all(host).unwrap();
+}
+
+#[test]
+fn the_executions_of_the_entry_lines_add_up_to_those_of_the_run() {
+    let (host, printed, [lines, _]) = entry_lines("tunnel-entry-sum", &[]);
+    let logged: u64 = lines.iter().map(|(_, executions)| executions).sum();
+    // "Worker 0 fuzzing complete: 1234 insn, 5678 insn/sec": worker::Stats
+    let reported: u64 = printed
+        .lines()
+        .filter_map(|line| line.split_once(" fuzzing complete: ")?.1.split_once(" insn,"))
+        .map(|(executions, _)| executions.parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(logged, reported);
+    // what the injectors received, and some of it more than once
+    let mut received = 0;
+    for pcpu in 2..5 {
+        received += common::lines(&host.join(format!("workdir/injector_{pcpu}.sock.trace"))).len() as u64;
+        let log = fs::read_to_string(host.join(format!("workdir/worker_{}.log", pcpu - 2))).unwrap();
+        assert!(log.contains("\"interrupted\""), "{log}");
+    }
+    assert_eq!(logged, received);
+    fs::remove_dir_all(host).unwrap();
+}
+
+/// A worker stopped before the end of its entry, here by `--max-insn`, says how far it went:
+/// no execution is missing from the lines.
+#[test]
+fn an_entry_cut_short_is_a_line_of_another_kind() {
+    // 750 executions for 762 entries: each worker is stopped on one
+    let (host, _, [finished, unfinished]) = entry_lines("tunnel-entry-cut", &["--max-insn", "250"]);
+    assert_eq!(unfinished.len(), 3, "{unfinished:?}");
+    let executions = |lines: &[(String, u64)]| lines.iter().map(|(_, executions)| executions).sum::<u64>();
+    assert!(executions(&finished) > 0, "{finished:?}");
+    assert_eq!(executions(&finished) + executions(&unfinished), 750);
+    assert!(unfinished.iter().all(|cut| finished.iter().all(|done| done.0 != cut.0)));
+    fs::remove_dir_all(host).unwrap();
+}
+
+#[test]
+fn no_entry_line_with_the_fixed_split() {
+    let (host, _, lines) = entry_lines("tunnel-entry-fixed", &["--tunnel-fixed-split"]);
+    assert!(lines.concat().is_empty(), "{lines:?}");
+    fs::remove_dir_all(host).unwrap();
+}
+
+/// Without Python, the fixed split: 3 workers search each their own range, in order, until its end.
 #[test]
 fn workers_share_the_space_and_finish() {
     let scenario = SCENARIOS.iter().find(|s| s.name == "hash-complete-3").unwrap();

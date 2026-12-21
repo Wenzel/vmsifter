@@ -17,3 +17,8 @@ pub mod worker;
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// The same with a space between the bytes, for the logs and the display that show them one by one: `0f 0b`.
+pub fn hex_spaced(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}

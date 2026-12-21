@@ -125,8 +125,9 @@ through `sudo`.
 It creates the parent XTF VM, forks it once per worker, fuzzes until interrupted
 (or `--max-insn`), and destroys the parent VM on exit, CTRL-C and errors included.
 
-On a terminal, a live view shows where each worker is (speed, current instruction,
-completion) and the statistics of the run, refreshed 10 times per second; `q` or CTRL-C stop
+On a terminal, a live view shows where each worker is (speed, current instruction, and for
+the tunnel its current entry), the progress of a tunnel run as one bar (entries done out of
+the total) and the statistics of the run, refreshed 10 times per second; `q` or CTRL-C stop
 the run. `--ui plain` keeps the plain messages, which is also what a run prints when its
 output is not a terminal (`./run.sh -t false`).
 
@@ -136,8 +137,25 @@ See the [configuration reference](docs/source/reference/configuration.md).
 
 ### Fuzzers
 
-The default fuzzer, `TUNNEL`, searches the instruction space byte by byte, each worker
-taking a range of first bytes.
+The default fuzzer, `TUNNEL`, searches the instruction space byte by byte. The search is a
+list of entries that all workers take from: an entry is `--min-prefix-count` to
+`--max-prefix-count` prefixes followed by one opcode byte (`01`, `26 01`), and a worker
+searches every instruction starting with its entry before it takes the next one. The results
+do not depend on the number of workers: same rows, in another order and in other files (see
+[Comparing results](#comparing-results)). More jobs than entries is fine. A prefix alone and
+instructions with more prefixes than `--max-prefix-count` are not run. Each worker log has one
+line per finished entry: the entry, its executions and its seconds
+(`Entry 660f: 1179524 executions, 138.768 s`). A worker stopped before the end of its entry
+(`--max-insn`, CTRL-C, injector gone) ends with a line `Unfinished entry ...`, so the lines of
+a log always add up to the executions of its worker.
+
+Not done yet: in 64-bit mode the REX bytes `40` to `4f` are not in the prefix list, so each is
+an entry that practically never ends. This waits for the discovery of the prefixes
+([#11](https://github.com/Wenzel/vmsifter/issues/11)); until then, add `0x40` to `0x4f` to
+`--prefix` to leave them out.
+
+`--tunnel-fixed-split` runs the former search, the one of the Python version: the first bytes
+are split once between the workers, and the results depend on their number.
 
 `-m RANDOM` runs random bytes of random length. The seed (`--seed`) is logged and stored
 in `config.txt`.
@@ -164,7 +182,32 @@ target/release/vmsifter -i DISASM -m RANDOM --max-insn 100000
 
 `csvdiff a.csv b.csv` compares two results files of any size row by row, leaving out what
 changes from one run to the next on the same CPU (performance counters, order of the
-registers, `insn_info` of I/O exits). Exit status: 0 same, 1 different, 2 cannot compare.
+registers, `insn_info` of I/O exits, `cpu_len` of hardware exceptions, values read by `RDTSC`,
+`RDTSCP`, `RDRAND` and `RDSEED`).
+Exit status: 0 same, 1 different, 2 cannot compare.
+
+Two tunnel runs log the same rows, but the rows of an entry can be in the file of any worker,
+and `csvdiff` compares row by row: merge the files of each run and sort them first. Both
+files must start with the header line, so it is kept out of the sort. Here for the workdirs
+`run1` and `run4`:
+
+```shell
+merge() { head -n 1 "$1_0.csv"; tail -q -n +2 "$1"_*.csv | LC_ALL=C sort; }
+merge run1/results > run1.csv
+merge run4/results > run4.csv
+target/release/csvdiff run1.csv run4.csv
+```
+
+The invalid opcodes are in files of their own, compared the same way:
+
+```shell
+merge run1/invalid_instructions > run1_invalid.csv
+merge run4/invalid_instructions > run4_invalid.csv
+target/release/csvdiff run1_invalid.csv run4_invalid.csv
+```
+
+This is for runs that ended by themselves: an interrupted run stops in the middle of its
+entries, and of a row.
 
 ## Output
 
@@ -188,6 +231,10 @@ per worker, plus `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` 
   version replays it once per job.
 - `x86.min_buffer` and `x86.max_end_first_byte` have no option: the Python version cannot
   be given a usable value for them either.
+- The tunnel shares a list of entries between its workers, each entry a search of its own:
+  the Python version splits the first bytes once between them. A prefix alone and
+  instructions with more prefixes than `--max-prefix-count` are not run.
+  `--tunnel-fixed-split` gives the search of the Python version.
 - `x86.prefix_64` has no option, and REX bytes are not prefixes in 64-bit mode: a 64-bit tunnel
   explores the instructions starting with one, as the Python version did before its update to
   dynaconf 3.3. Add `0x40` to `0x4f` to `--prefix` to skip them.
@@ -202,8 +249,9 @@ per worker, plus `config.txt`, `cpuinfo`, and with the Xen injector `dmidecode` 
 
 Each fuzzer is also compared with its Python version: both are given the same injector
 (`dummy-injector`) and must send the same instructions, write the same CSV rows and log
-the same progress. These tests are ignored by default (`tests/python_fuzzer.py` is their
-Python side). They need `VMSIFTER_PYTHON`, a Python interpreter in which the Python
+the same progress; the tunnel is compared with `--tunnel-fixed-split`. These tests are
+ignored by default (`tests/python_fuzzer.py` is their Python side). They need
+`VMSIFTER_PYTHON`, a Python interpreter in which the Python
 `vmsifter` package is installed (the one of git commit `98822b0`):
 
 ```shell

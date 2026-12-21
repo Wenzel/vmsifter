@@ -104,6 +104,8 @@ impl Differential<'_> {
     pub fn rust(&self, host: &Path) -> (PathBuf, Vec<PathBuf>) {
         let mut cmd = vmsifter(host);
         self.settings(&mut cmd);
+        // the search of the Python version
+        cmd.env("VMSIFTER_TUNNEL_FIXED_SPLIT", "1");
         // PCPUs 2 to workers + 1
         cmd.env("FAKE_MAX_CPU_ID", (self.workers + 1).to_string());
         cmd.args(["-m", self.mode, "--jobs", &self.workers.to_string()]);

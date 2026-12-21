@@ -8,6 +8,7 @@ use std::{env, fs, thread};
 
 use clap::Parser;
 use vmsifter::config::{Config, FuzzerMode, Ui};
+use vmsifter::fuzzer::tunnel::Entries;
 use vmsifter::{fuzzer, injector, worker};
 
 mod tui;
@@ -52,15 +53,19 @@ fn run(cfg: &Config) -> io::Result<()> {
     // Declared before the injectors, so dropped after them, on every path out of this function.
     let backend = injector::backend(cfg, &STOP)?;
     let slots = backend.slots(jobs)?;
-    // A wrong fuzzer setting is reported before a parent VM is created for nothing. For the
-    // tunnel, each worker: its start depends on its share of the search space.
-    let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel {
-        slots.len()
-    } else {
-        1
-    };
-    for worker in 0..checked {
-        fuzzer::new(cfg, seed, worker, slots.len())?;
+    // A wrong fuzzer setting is reported before a parent VM is created for nothing.
+    // The list of entries is all the tunnels of the workers share, and all their settings can get wrong.
+    let entries = &Entries::shared(cfg)?;
+    if entries.is_none() {
+        // with a fixed split, each worker: its start depends on its share of the search space
+        let checked = if cfg.fuzzer_mode == FuzzerMode::Tunnel {
+            slots.len()
+        } else {
+            1
+        };
+        for worker in 0..checked {
+            fuzzer::new(cfg, seed, worker, slots.len(), None)?;
+        }
     }
     // one after the other: Xen forks the parent VM for each of them
     let injectors = slots
@@ -85,7 +90,7 @@ fn run(cfg: &Config) -> io::Result<()> {
                 eprintln!("Assign Worker ID {id} => slot {slot}");
                 s.spawn(move || {
                     // a fuzzer that cannot start is an end as well, for who watches the workers
-                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers)
+                    let mut fuzzer = fuzzer::new(cfg, seed, id, nb_workers, entries.as_ref())
                         .inspect_err(|e| status.lock().unwrap().end = Some(worker::End::Failed(e.to_string())))?;
                     // the injector is dropped with this thread: stopped before the backend goes
                     worker::run(id, cfg, &mut *fuzzer, &mut *injector, &STOP, status)
@@ -94,7 +99,7 @@ fn run(cfg: &Config) -> io::Result<()> {
             .collect();
         if live {
             // the workers do not depend on it: without a display, they go on
-            if let Err(e) = tui::run(cfg, seed, &slots, &statuses, &STOP, || {
+            if let Err(e) = tui::run(cfg, seed, &slots, &statuses, entries.as_deref(), &STOP, || {
                 workers.iter().all(|w| w.is_finished())
             }) {
                 eprintln!("No live view: {e}");

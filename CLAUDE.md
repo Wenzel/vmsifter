@@ -85,7 +85,7 @@ The two layers communicate over **Unix domain sockets** (`AF_UNIX`, `SOCK_SEQPAC
 
 ### Core Components
 
-**`main`** (`src/main.rs`): Main orchestrator. Parses the configuration, creates the workdir, writes `config.txt` and `cpuinfo`, installs the SIGINT/SIGTERM handler. Creates the injector backend, asks it for the slots workers can run on (Xen: PCPUs), creates one injector per slot, then spawns one worker thread per injector (`std::thread::scope`), each with its own fuzzer instance (`fuzzer::new(cfg, seed, id, nb_workers)`). Reports the statistics of each worker; the injectors, then the backend (parent VM), are dropped on every path out.
+**`main`** (`src/main.rs`): Main orchestrator. Parses the configuration, creates the workdir, writes `config.txt` and `cpuinfo`, installs the SIGINT/SIGTERM handler. Creates the injector backend, asks it for the slots workers can run on (Xen: PCPUs), creates one injector per slot, then spawns one worker thread per injector (`std::thread::scope`), each with its own fuzzer instance (`fuzzer::new(cfg, seed, id, nb_workers, entries)`). Reports the statistics of each worker; the injectors, then the backend (parent VM), are dropped on every path out.
 
 **Worker** (`src/worker.rs`): Per-CPU execution loop running in a thread. Core loop in `worker::run()`:
 1. `fuzzer.current()` — the instruction to run, `None` when the fuzzer is done
@@ -93,7 +93,7 @@ The two layers communicate over **Unix domain sockets** (`AF_UNIX`, `SOCK_SEQPAC
 3. `fuzzer.feedback(&res, &mut csv)` — the fuzzer logs to CSV what is final (not a retry) and moves on
 4. Repeat until the fuzzer is done, the injector closes its socket, `--max-insn` is reached or a signal is received
 
-Each worker logs to `{workdir}/worker_{id}.log` and returns `worker::Stats` on completion (execution count, `exit-type` distribution, execution speed).
+Each worker logs to `{workdir}/worker_{id}.log` (for the tunnel, one line per entry it took: `Entry ...` once finished, `Unfinished entry ...` for the one it is stopped on) and returns `worker::Stats` on completion (execution count, `exit-type` distribution, execution speed).
 
 **Injectors** (`src/injector/`): Interface between VMSifter and execution backends. `injector::Backend` is what a run shares, `injector::Injector` runs instructions for one worker.
 
@@ -107,10 +107,10 @@ Each worker logs to `{workdir}/worker_{id}.log` and returns `worker::Stats` on c
 **C Injector** (`injector/main.c`):
 - Connects to the Unix socket
 - Sets up guest memory: deduplicates critical pages (IDT, GDT, stack, code), configures EPT permissions
-- Event loop: on each VMEXIT, reads perf counters via `xc_vcpu_get_msrs()`, captures all GP registers + CR2, sends `InjectorResultMessage`, receives next instruction, writes it to guest memory at `0xa000 - insn_size`, resets registers to canary state, resumes with `VMI_EVENT_RESPONSE_RESET_FORK_STATE`
+- Event loop: on each VMEXIT, reads perf counters via `xc_vcpu_get_msrs()`, captures all GP registers + CR2, sends `InjectorResultMessage`, receives next instruction, puts back the pages an instruction can write to (the reset of the fork does not), writes it to guest memory at `0xa000 - insn_size`, resets registers to canary state, resumes with `VMI_EVENT_RESPONSE_RESET_FORK_STATE`
 
 **Fuzzers** (`src/fuzzer.rs`, `src/fuzzer/`): All fuzzers implement the `fuzzer::Fuzzer` trait (`current()` / `feedback()`), so the next instruction can depend on the previous execution result.
-- **TUNNEL** (`src/fuzzer/tunnel.rs`): Primary algorithm. Systematically explores x86 instruction space byte-by-byte using a "marker" index. EPT execute fault = incomplete instruction (needs more bytes). A complete instruction ending with a zero byte triggers a backwards search to find its shortest encoding. Nibble-skipping optimization after 10 similar results. Partitioned by first-byte range for parallelism.
+- **TUNNEL** (`src/fuzzer/tunnel.rs`): Primary algorithm. Systematically explores x86 instruction space byte-by-byte using a "marker" index. EPT execute fault = incomplete instruction (needs more bytes). A complete instruction ending with a zero byte triggers a backwards search to find its shortest encoding. Nibble-skipping optimization after 10 similar results. Shared between workers as a list of entries (`tunnel::Entries`): an entry is `--min-prefix-count` to `--max-prefix-count` prefixes followed by one opcode byte, entry `n` is computed from `n`, and the workers share only its two counters, the next entry to take and the entries done (`Arc<Entries>` from `main`, `Entries::shared()`). Each entry is a search of its own, with no previous result, over when its opcode would change: the rows do not depend on the number of workers. A prefix alone and instructions with more prefixes than the maximum are not run. `--tunnel-fixed-split` keeps the former search (first-byte ranges split once, `tunnel::partition()`), used by the Python comparison tests. 64-bit: entries `40` to `4f` (REX) practically never end until prefixes are discovered (issue #11).
 - **RANDOM** (`Random` in `src/fuzzer.rs`): Random length + random bytes, from a seeded generator (`--seed`).
 - **CSV** (`Csv` in `src/fuzzer.rs`): Replays the `insn` column of a CSV file (`-e <file>`) for differential testing, with one worker. Can generate prefix and extra-byte variations and log only the differences with the file.
 - **DRIZZLER** (`src/fuzzer/drizzler.rs`): Multi-instruction tests around `lzcnt` and `movsb`, assembled with keystone (`drizzler` cargo feature).
@@ -153,7 +153,7 @@ Worker (Rust)                   Injector (C)
 
 Columns: `insn` (hex), `length`, `exit-type`, `misc` (cpu_len, insn_info, vectoring info, stack value, CR2, GLA), `pfct1-7` (perf counter deltas), `reg-delta` (RIP, then register changes from canary values, in a fixed order).
 
-The `csvdiff` binary (`src/bin/csvdiff.rs`) compares two results files.
+The `csvdiff` binary (`src/bin/csvdiff.rs`) compares two results files row by row. Two tunnel runs: merge the files of each run and sort them first (README, "Comparing results").
 
 ### Data Flow
 
@@ -166,7 +166,7 @@ main: run()
   |     \-- SocketInjector: listens on injector_{pcpu}.sock, spawns the C injector
   |           \-- C injector: connects, forks the parent VM (COW), pins the fork
   |-- for each injector: worker thread
-  |     |-- fuzzer::new(): the worker's share of the search space
+  |     |-- fuzzer::new(): the worker's share of the search space (tunnel: entries of the shared list)
   |     |-- fuzzer.current() -> injector.exec() -> fuzzer.feedback()
   |     \-- CsvOutput logs final results per instruction
   \-- prints worker::Stats, drops the injectors (forks destroyed), then the parent VM
@@ -179,6 +179,8 @@ Every setting is a command-line option (clap, `src/config.rs`) and a `VMSIFTER_*
 - `--fuzzer-mode` / `VMSIFTER_FUZZER_MODE`: Type of instruction generation (TUNNEL, RANDOM, CSV, DRIZZLER)
 - `--injector-mode` / `VMSIFTER_INJECTOR_MODE`: Execution backend (XENVM, DISASM)
 - `--insn-buf-size` / `VMSIFTER_INSN_BUF_SIZE`: Max instruction length (default 15)
+- `--min-prefix-count`, `--max-prefix-count` / `VMSIFTER_MIN_PREFIX_COUNT`, `VMSIFTER_MAX_PREFIX_COUNT`: Prefixes of the tunnel entries (default 0)
+- `--tunnel-fixed-split` / `VMSIFTER_TUNNEL_FIXED_SPLIT`: Former tunnel search, split once by first-byte range
 - `--exec-mode` / `VMSIFTER_X86__EXEC_MODE`: 32, 32pae, or 64-bit execution
 - `--perfcts` / `VMSIFTER_INJECTOR__XENVM__PERFCTS`: PERFEVTSEL values of the programmable performance counters
 - `--workdir` / `VMSIFTER_WORKDIR`: Output directory for results
@@ -187,7 +189,7 @@ Every setting is a command-line option (clap, `src/config.rs`) and a `VMSIFTER_*
 
 - `src/`: Rust crate `vmsifter`
   - `main.rs`, `worker.rs`: Orchestration and per-CPU execution
-  - `tui.rs`: Live view of a run (`--ui`), fed by the `worker::Snapshot` each worker publishes every 50 ms
+  - `tui.rs`: Live view of a run (`--ui`), fed by the `worker::Snapshot` each worker publishes every 50 ms and, for the bar of the tunnel, by the entries done of the shared `tunnel::Entries`
   - `config.rs`: Options and environment variables
   - `injector/`: `Backend` and `Injector` traits (`mod.rs`), Xen (`xenvm.rs`) and disassembler (`disasm.rs`) implementations
   - `fuzzer.rs`, `fuzzer/`: `Fuzzer` trait, Random and CSV fuzzers; Tunnel (`tunnel.rs`), Drizzler (`drizzler.rs`)

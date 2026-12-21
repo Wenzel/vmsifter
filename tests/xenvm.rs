@@ -152,19 +152,43 @@ fn sigint_ends_a_setup_that_does_not() {
 #[test]
 fn a_tunnel_no_worker_can_start_creates_no_vm() {
     let host = fake_host("tunnel-starts");
-    // behind a prefix, the workers after the first one start from a single byte: too short
-    let output = common::vmsifter(&host)
-        .args(["-m", "TUNNEL", "--jobs", "2"])
-        .args(["--min-prefix-count", "1", "--max-prefix-count", "1"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
+    let behind_a_prefix = ["--min-prefix-count", "1", "--max-prefix-count", "1"];
+    for wrong in [
+        // no prefix to start an entry with
+        &["--prefix", "[]"][..],
+        // fixed split: the workers after the first one start from a single byte, too short
+        &["--tunnel-fixed-split"],
+    ] {
+        let output = common::vmsifter(&host)
+            .args(["-m", "TUNNEL", "--jobs", "2"])
+            .args(behind_a_prefix)
+            .args(wrong)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{wrong:?}");
+    }
     let calls = xl_calls(&host);
     assert!(!calls.iter().any(|call| call.starts_with("xl create")), "{calls:?}");
 
-    // more jobs than first bytes to share, on a host with room for 2 workers: 2 are run
+    // entries have their prefixes: every worker can start behind one
     let output = common::vmsifter(&host)
-        .args(["-m", "TUNNEL", "--jobs", "512", "--max-insn", "10"])
+        .args(["-m", "TUNNEL", "--jobs", "2", "--max-insn", "10"])
+        .args(behind_a_prefix)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    // fixed split, more jobs than first bytes to share, on a host with room for 2 workers: 2 are run
+    let output = common::vmsifter(&host)
+        .args([
+            "-m",
+            "TUNNEL",
+            "--jobs",
+            "512",
+            "--max-insn",
+            "10",
+            "--tunnel-fixed-split",
+        ])
         .env("FAKE_MAX_CPU_ID", "3")
         .output()
         .unwrap();
