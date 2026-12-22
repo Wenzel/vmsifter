@@ -46,8 +46,23 @@ pub fn partition(nb_parts: usize, start: u8, end: u8) -> io::Result<Vec<(u8, u8)
         .collect())
 }
 
+/// How many opcodes start with `start` in at most `room` bytes: 1 unless the manual says
+/// `start` is not an opcode alone, the opcode is then the byte behind it. The two-byte and
+/// three-byte maps, EVEX, XOP, VEX, the x87.
+/// Only where the list is cut: a byte missing here is one long entry, nothing is left out of
+/// the search, and a byte that should not be here is 256 short ones.
+fn nb_opcodes(start: &[u8], room: usize) -> u64 {
+    match start {
+        _ if start.len() >= room => 1,
+        [0x0F] => 254 + 2 * nb_opcodes(&[0x0F, 0x38], room),
+        [0x0F, 0x38 | 0x3A] | [0x62 | 0x8F | 0xC4 | 0xC5 | 0xD8..=0xDF] => 256,
+        _ => 1,
+    }
+}
+
 /// What a run searches, in the order the workers take it: every chain of `min_prefix_count`
-/// to `max_prefix_count` prefixes followed by one byte that is not a prefix, the opcode.
+/// to `max_prefix_count` prefixes followed by an opcode, one byte that is not a prefix and
+/// the bytes of the opcode behind it when it is an escape (`nb_opcodes`): `01`, `0f a2`, `0f 38 00`.
 /// Shorter chains first, then chains and opcodes in ascending order.
 /// The list is not stored: entry `n` is computed from `n`. The workers share two counters and,
 /// behind a lock taken once per entry, the prefixes and the opcodes.
@@ -83,6 +98,8 @@ struct Lists {
     opcodes: Vec<u8>,
     /// Length of the shortest chains.
     min: usize,
+    /// Bytes of the buffer behind the longest chains: no opcode is longer.
+    room: usize,
     state: Discovered,
     /// What the discovery says of the prefixes it found, for the terminal.
     report: Option<String>,
@@ -96,11 +113,18 @@ impl Lists {
         // no error for more: a chain is followed by its opcode in the buffer, which bounds the fixed split as well
         let max = cfg.max_prefix_count.min(cfg.insn_buf_size as usize - 1);
         let nb_prefixes = prefixes.len() as u64;
+        let mut lists = Self {
+            prefixes,
+            opcodes,
+            min: cfg.min_prefix_count,
+            room: cfg.insn_buf_size as usize - max,
+            ..Self::default()
+        };
         let count = (cfg.min_prefix_count..=max)
             .try_fold(0u64, |chains, len| {
                 chains.checked_add(nb_prefixes.checked_pow(len as u32)?)
             })
-            .and_then(|chains| chains.checked_mul(opcodes.len() as u64))
+            .and_then(|chains| chains.checked_mul(lists.per_chain()))
             .ok_or_else(|| io::Error::other("Tunnel: too many entries, decrease MAX_PREFIX_COUNT"))?;
         if count == 0 {
             return Err(io::Error::other(format!(
@@ -108,13 +132,13 @@ impl Lists {
                 cfg.min_prefix_count, cfg.max_prefix_count, cfg.insn_buf_size
             )));
         }
-        Ok(Self {
-            prefixes,
-            opcodes,
-            min: cfg.min_prefix_count,
-            state: Discovered::All(count),
-            report: None,
-        })
+        lists.state = Discovered::All(count);
+        Ok(lists)
+    }
+
+    /// How many entries have the same chain: the opcodes, those known so far.
+    fn per_chain(&self) -> u64 {
+        self.opcodes.iter().map(|&byte| nb_opcodes(&[byte], self.room)).sum()
     }
 
     /// How many entries are known so far, from the first one of the list.
@@ -122,7 +146,7 @@ impl Lists {
         match self.state {
             Discovered::All(count) => count,
             // with no prefix asked for, the first entries are the opcodes, in the order they are told
-            _ if self.min == 0 => self.opcodes.len() as u64,
+            _ if self.min == 0 => self.per_chain(),
             _ => 0,
         }
     }
@@ -130,9 +154,9 @@ impl Lists {
     /// Write entry `n` at the start of `buf`: its prefixes, then its opcode. Returns its length.
     fn write(&self, n: u64, buf: &mut [u8]) -> usize {
         debug_assert!(n < self.known());
-        let (nb_prefixes, nb_opcodes) = (self.prefixes.len() as u64, self.opcodes.len() as u64);
+        let (nb_prefixes, per_chain) = (self.prefixes.len() as u64, self.per_chain());
         // the number of its chain among all of them, then among those of its length
-        let mut chain = n / nb_opcodes;
+        let mut chain = n / per_chain;
         let mut len = self.min;
         let mut same_len = nb_prefixes.pow(len as u32);
         while chain >= same_len {
@@ -145,8 +169,26 @@ impl Lists {
             *byte = self.prefixes[(chain % nb_prefixes) as usize];
             chain /= nb_prefixes;
         }
-        buf[len] = self.opcodes[(n % nb_opcodes) as usize];
-        len + 1
+        // the number of its opcode among those behind the chain, then among those behind each byte it has so far
+        let mut opcode = n % per_chain;
+        let mut end = len;
+        let mut bytes = self.opcodes.clone();
+        loop {
+            for &byte in &bytes {
+                buf[end] = byte;
+                let behind = nb_opcodes(&buf[len..=end], self.room);
+                if opcode < behind {
+                    break;
+                }
+                opcode -= behind;
+            }
+            end += 1;
+            if nb_opcodes(&buf[len..end], self.room) == 1 {
+                return end;
+            }
+            // behind an escape, any byte
+            bytes = (0..=0xFF).collect();
+        }
     }
 }
 
@@ -173,6 +215,7 @@ impl Entries {
             let lists = entries.lists.get_mut().unwrap();
             *lists = Lists {
                 min: lists.min,
+                room: lists.room,
                 ..Lists::default()
             };
         }
@@ -288,9 +331,9 @@ pub struct Tunnel {
     len: usize,
     /// Index of the byte being incremented.
     marker: usize,
-    /// Index of the leftmost byte the search changes: 0, or the opcode of an entry, behind its prefixes.
+    /// Index of the leftmost byte the search changes: 0, or the last byte of an entry.
     root: usize,
-    /// Last value of that byte in the search, included: the opcode itself for an entry.
+    /// Last value of that byte in the search, included: the byte itself for an entry.
     last_root: u8,
     previous_length: usize,
     /// The marker byte is searched as two 4-bit columns, the "tunnels": how many times each was skipped ahead.
@@ -957,31 +1000,72 @@ mod tests {
         buf[..len].to_vec()
     }
 
-    /// The list of issue #10, 32-bit: `00 01 ... 25 27 ... ff | 26 00 26 01 ... 26 ff | 2e 00 ... | 26 26 00 ...`
+    /// The opcodes behind a chain, 32-bit: 245 first bytes, 766 opcodes behind `0f` instead
+    /// of it, 256 behind each of the 12 other escapes.
+    const OPCODES: u64 = 245 + 765 + 12 * 255;
+
+    /// The list of issue #10, 32-bit: `00 01 ... 25 27 ... ff | 26 00 26 01 ... 26 ff | 2e 00 ... | 26 26 00 ...`,
+    /// where an escape is each of the opcodes behind it: `0e | 0f 00 ... 0f 37 | 0f 38 00 ... 0f 38 ff | 0f 39 ...`
     #[test]
     fn entries_are_computed_from_their_number() {
         // no prefix unless asked for
-        assert_eq!(Entries::new(&config()).unwrap().count(), Some(245));
+        assert_eq!(Entries::new(&config()).unwrap().count(), Some(OPCODES));
         let up_to = |max: &str| Entries::new(&Config::parse_from(["vmsifter", "--max-prefix-count", max])).unwrap();
-        assert_eq!(up_to("1").count(), Some(2_940));
+        assert_eq!(up_to("1").count(), Some(12 * OPCODES));
         let entries = up_to("2");
-        assert_eq!(entries.count(), Some(32_585));
+        assert_eq!(entries.count(), Some(133 * OPCODES));
         for (n, expected) in [
             (0, &[0x00][..]),
-            (0x25, &[0x25]),
-            (0x26, &[0x27]),
-            (244, &[0xFF]),
-            (245, &[0x26, 0x00]),
-            (246, &[0x26, 0x01]),
-            (489, &[0x26, 0xFF]),
-            (490, &[0x2E, 0x00]),
-            (2_939, &[0xF3, 0xFF]),
-            (2_940, &[0x26, 0x26, 0x00]),
-            (3_185, &[0x26, 0x2E, 0x00]),
-            (32_584, &[0xF3, 0xF3, 0xFF]),
+            (0x0E, &[0x0E]),
+            (0x0F, &[0x0F, 0x00]),
+            (0x0F + 0x37, &[0x0F, 0x37]),
+            (0x0F + 0x38, &[0x0F, 0x38, 0x00]),
+            (0x0F + 0x38 + 255, &[0x0F, 0x38, 0xFF]),
+            (0x0F + 0x38 + 256, &[0x0F, 0x39]),
+            (0x0F + 0x39 + 256, &[0x0F, 0x3A, 0x00]),
+            (0x0F + 0x39 + 512, &[0x0F, 0x3B]),
+            (0x0F + 765, &[0x0F, 0xFF]),
+            (0x10 + 765, &[0x10]),
+            (0x25 + 765, &[0x25]),
+            (0x26 + 765, &[0x27]),
+            (OPCODES - 2, &[0xFE]),
+            (OPCODES - 1, &[0xFF]),
+            (OPCODES, &[0x26, 0x00]),
+            (OPCODES + 1, &[0x26, 0x01]),
+            (2 * OPCODES - 1, &[0x26, 0xFF]),
+            (2 * OPCODES, &[0x2E, 0x00]),
+            (12 * OPCODES - 1, &[0xF3, 0xFF]),
+            (12 * OPCODES, &[0x26, 0x26, 0x00]),
+            (13 * OPCODES, &[0x26, 0x2E, 0x00]),
+            (13 * OPCODES + 0x0F + 0x38, &[0x26, 0x2E, 0x0F, 0x38, 0x00]),
+            (133 * OPCODES - 1, &[0xF3, 0xF3, 0xFF]),
         ] {
             assert_eq!(entry(&entries, n), expected, "entry {n}");
         }
+        // the x87, VEX: the byte behind them
+        let entries = Entries::new(&config()).unwrap();
+        let d8 = 0xD8 - 8 + 765 + 4 * 255;
+        assert_eq!(entry(&entries, d8 - 1), [0xD7]);
+        assert_eq!(entry(&entries, d8), [0xD8, 0x00]);
+        assert_eq!(entry(&entries, d8 + 256), [0xD9, 0x00]);
+    }
+
+    /// An opcode is not cut further than the buffer goes behind the longest chains.
+    #[test]
+    fn escapes_fit_in_the_buffer() {
+        let sized = |size: &str, max: &str| {
+            let args = ["vmsifter", "--insn-buf-size", size, "--max-prefix-count", max];
+            Entries::new(&Config::parse_from(args)).unwrap()
+        };
+        let entries = sized("1", "0");
+        assert_eq!(entries.count(), Some(245));
+        assert_eq!(entry(&entries, 0x0F), [0x0F]);
+        // 2 bytes behind the chains of 1: nothing behind 0f 38, and the same without a chain
+        let entries = sized("3", "1");
+        assert_eq!(entries.count(), Some(12 * (245 + 13 * 255)));
+        assert_eq!(entry(&entries, 0x0F + 0x38), [0x0F, 0x38]);
+        assert_eq!(entry(&entries, 0x0F + 0x39), [0x0F, 0x39]);
+        assert_eq!(entry(&entries, 245 + 13 * 255 + 0x0F), [0x26, 0x0F, 0x00]);
     }
 
     /// The list does not depend on how the prefixes were given: unsorted, or one of them twice.
@@ -990,10 +1074,10 @@ mod tests {
         let mut cfg = Config::parse_from(["vmsifter", "--max-prefix-count", "1"]);
         cfg.prefix = Some(PrefixList(vec![0x66, 0x26, 0x66]));
         let entries = Entries::new(&cfg).unwrap();
-        // 254 opcodes, alone and behind each of the 2 prefixes
-        assert_eq!(entries.count(), Some(3 * 254));
-        assert_eq!(entry(&entries, 254), [0x26, 0x00]);
-        assert_eq!(entry(&entries, 2 * 254), [0x66, 0x00]);
+        // 9 more first bytes than with the 11 prefixes, alone and behind each of the 2 prefixes
+        assert_eq!(entries.count(), Some(3 * (OPCODES + 9)));
+        assert_eq!(entry(&entries, OPCODES + 9), [0x26, 0x00]);
+        assert_eq!(entry(&entries, 2 * (OPCODES + 9)), [0x66, 0x00]);
     }
 
     #[test]
@@ -1015,17 +1099,15 @@ mod tests {
             let mut previous = (0, vec![]);
             for n in 0..entries.count().unwrap() {
                 let entry = entry(&entries, n);
-                let (opcode, chain) = entry.split_last().unwrap();
+                // behind the chain, an opcode: 1 to 3 bytes, the first one not a prefix
+                let chain = entry.iter().take_while(|byte| cfg.prefixes().contains(byte)).count();
+                assert!((1..=3).contains(&(entry.len() - chain)), "{entry:x?}");
                 assert!(
-                    !cfg.prefixes().contains(opcode) && chain.iter().all(|byte| cfg.prefixes().contains(byte)),
-                    "{entry:x?}"
-                );
-                assert!(
-                    (cfg.min_prefix_count..=cfg.max_prefix_count).contains(&chain.len()),
+                    (cfg.min_prefix_count..=cfg.max_prefix_count).contains(&chain),
                     "{entry:x?}"
                 );
                 // shorter chains first, then in the order of the bytes: no entry comes twice
-                let order = (entry.len(), entry);
+                let order = (chain, entry);
                 assert!(previous < order, "{previous:x?} before {order:x?}");
                 previous = order;
             }
@@ -1089,15 +1171,8 @@ mod tests {
             // complete, and the CPU does not say how long it is
             next = run.send(&mtf(0));
         }
-        let prefixes = cfg.prefixes();
-        let expected: Vec<String> = prefixes
-            .iter()
-            .flat_map(|prefix| {
-                (0..=0xFF)
-                    .filter(|opcode| !prefixes.contains(opcode))
-                    .map(move |opcode| format!("{prefix:02x}{opcode:02x}"))
-            })
-            .collect();
+        // each entry, once
+        let expected: Vec<String> = (0..11 * OPCODES).map(|n| hex(&entry(&entries, n))).collect();
         assert_eq!(sent, expected);
         assert_eq!(run.tunnel.completion(), Some(100.0));
         assert_eq!(Some(entries.done()), entries.count());
@@ -1118,7 +1193,7 @@ mod tests {
         assert_eq!(first.send(&mtf(1)), Some(vec![0x03]));
         assert_eq!(entries.done(), 2);
         // how far in the list
-        assert_eq!(first.tunnel.completion(), Some(300.0 / 245.0));
+        assert_eq!(first.tunnel.completion(), Some(300.0 / OPCODES as f64));
         fs::remove_dir_all(first.dir).unwrap();
         fs::remove_dir_all(second.dir).unwrap();
 
@@ -1148,14 +1223,14 @@ mod tests {
     #[test]
     fn entry_being_searched() {
         let cfg = Config::parse_from(["vmsifter", "--max-prefix-count", "1"]);
-        let mut run = from_entries("entry-shown", &cfg, &list(&cfg, 246));
+        let mut run = from_entries("entry-shown", &cfg, &list(&cfg, OPCODES + 1));
         assert_eq!(run.tunnel.entry(), Some(&[0x26, 0x01][..]));
         assert_eq!(run.send(&incomplete()), Some(vec![0x26, 0x01, 0x00]));
         assert_eq!(run.tunnel.entry(), Some(&[0x26, 0x01][..]));
         fs::remove_dir_all(run.dir).unwrap();
 
         // nothing left in the list
-        let over = Tunnel::from_entries(&cfg, list(&cfg, 2_940), 0);
+        let over = Tunnel::from_entries(&cfg, list(&cfg, 12 * OPCODES), 0);
         assert_eq!(over.entry(), None);
         // a fixed split has no entries
         assert_eq!(Tunnel::for_worker(&cfg, 0, 1).unwrap().entry(), None);

@@ -304,8 +304,8 @@ mod tests {
         let second = second.waited();
         // up to the end of the discovery: worker 0 is on its own first entry
         first.run_to(|_| entries.count().is_some());
-        // 245 opcodes behind each of the 11 prefixes
-        assert_eq!(entries.count(), Some(2_695));
+        // 245 first bytes behind each of the 11 prefixes, the 13 escapes cut: 765 more opcodes behind 0f, 255 behind the others
+        assert_eq!(entries.count(), Some(11 * 4_070));
         assert_eq!(
             second.recv_timeout(Duration::from_secs(20)),
             Ok(Ok(Some(vec![0x26, 0x00])))
@@ -338,18 +338,20 @@ mod tests {
         let (cfg, entries) = run("rows-alone", &args);
         let mut alone = worker(&cfg, &entries, 0);
         alone.run_to(|_| false);
-        assert_eq!((Some(entries.done()), entries.count()), (Some(2_940), Some(2_940)));
+        // 2 bytes behind the chains: each of the 13 escapes is 256 entries
+        assert_eq!((Some(entries.done()), entries.count()), (Some(42_720), Some(42_720)));
         let expected = rows(&cfg, vec![alone]);
         assert!(expected.len() > 10_000, "{} rows", expected.len());
 
         let (cfg, entries) = run("rows-early", &args);
         let mut first = first_worker(&cfg, &entries);
         first.score_under(0x30);
-        // every opcode told so far is searched before the discovery goes on: 00 to 2f, but 26 and 2e
+        // every opcode told so far is searched before the discovery goes on: 00 to 2f, but 26 and 2e,
+        // and the 256 behind 0f
         let mut second = worker(&cfg, &entries, 1);
         second.run_to(|_| false);
         assert!(second.tunnel.waiting().is_some());
-        assert_eq!((entries.done(), entries.count()), (46, None));
+        assert_eq!((entries.done(), entries.count()), (46 + 255, None));
         let mut third = worker(&cfg, &entries, 2);
         first.run_to(|_| entries.count().is_some());
         // what they waited for is known: 30 and 31, when worker 0 is on 32
@@ -384,16 +386,16 @@ mod tests {
     #[test]
     fn the_prefixes_of_the_manual_are_found_with_the_disassembler() {
         for (mode, found, count) in [
-            ("32", "11 prefix(es) found (26 2e 36 3e 64 65 66 67 f0 f2 f3)", 245),
+            ("32", "11 prefix(es) found (26 2e 36 3e 64 65 66 67 f0 f2 f3)", 4_070),
             (
                 "64",
                 "27 prefix(es) found (26 2e 36 3e 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 64 65 66 67 f0 f2 f3)",
-                229,
+                4_054,
             ),
         ] {
             let (report, tunnel, entries, workdir) = discover(&format!("found-{mode}"), &["--exec-mode", mode]);
             assert!(report.starts_with(&format!("Prefix discovery: {found}, ")), "{report}");
-            // the campaign is next, on a list made of what was found: every other byte is an opcode
+            // the campaign is next, on a list made of what was found: every other byte starts an opcode
             assert_eq!(entries.count(), Some(count));
             assert_eq!(tunnel.entry(), Some(&[0x00][..]));
             assert_eq!(tunnel.current(), Some(&[0x00][..]));
