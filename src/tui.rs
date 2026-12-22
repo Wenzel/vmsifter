@@ -477,7 +477,7 @@ mod tests {
         }
     }
 
-    /// The list of 2,940 entries, `done` of them searched to their end.
+    /// The list of 48,840 entries, `done` of them searched to their end.
     fn entries(done: u64) -> Entries {
         let entries = Entries::new(&Config::parse_from(["vmsifter", "--max-prefix-count", "1"])).unwrap();
         (0..done).for_each(|_| entries.finish());
@@ -530,9 +530,9 @@ mod tests {
             .iter()
             .map(|entry| searching(entry, entry))
             .collect();
-        let lines = screen(&workers, Some(&entries(1_470)));
+        let lines = screen(&workers, Some(&entries(24_420)));
         assert!(
-            lines.iter().any(|line| line.contains(" Entries · 1,470 / 2,940 ")),
+            lines.iter().any(|line| line.contains(" Entries · 24,420 / 48,840 ")),
             "{lines:#?}"
         );
         // half of the 158 columns between the borders
@@ -546,9 +546,9 @@ mod tests {
             };
             4
         ];
-        let lines = screen(&workers, Some(&entries(2_940)));
+        let lines = screen(&workers, Some(&entries(48_840)));
         assert!(
-            lines.iter().any(|line| line.contains(" Entries · 2,940 / 2,940 ")),
+            lines.iter().any(|line| line.contains(" Entries · 48,840 / 48,840 ")),
             "{lines:#?}"
         );
         let bar = under(&lines, " Entries ");
