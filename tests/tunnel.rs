@@ -321,7 +321,7 @@ fn the_log_says_what_prefixes_were_found_and_when_they_are_left_out() {
 
 #[test]
 fn a_list_of_prefixes_given_is_used_without_a_discovery() {
-    // es and data only: lock, f0, is one of the 254 first bytes, 13 of them escapes cut in a buffer of 3
+    // es and data only: lock, f0, is one of the 254 first bytes, and 0f is the 766 opcodes behind it
     let args = ["--insn-buf-size", "3", "--prefix", "[0x26, 0x66]"];
     let workdir = disasm_run("prefix-given", 2, &args);
     assert!(!workdir.join("prefix_scores.csv").exists());
@@ -330,7 +330,7 @@ fn a_list_of_prefixes_given_is_used_without_a_discovery() {
         .collect();
     for log in &logs {
         // from its first line, the worker has the list
-        assert!(log.starts_with("Fuzzing range: 4079 entries\n"), "{log}");
+        assert!(log.starts_with("Fuzzing range: 1019 entries\n"), "{log}");
         assert!(!log.contains("Prefix discovery"), "{log}");
     }
     assert!(logs.concat().contains("\nEntry f0: "), "{logs:?}");
@@ -570,8 +570,7 @@ fn each_finished_entry_is_a_line_of_a_worker_log() {
     // each opcode, with no prefix and behind each of the 2: once, whoever searched it
     // an escape is not an opcode: each byte behind it is, or is one more escape
     fn opcodes(chain: &str, start: String, all: &mut Vec<String>) {
-        let x87 = start.len() == 2 && start.starts_with('d') && start.as_bytes()[1] >= b'8';
-        if x87 || matches!(start.as_str(), "0f" | "0f38" | "0f3a" | "62" | "8f" | "c4" | "c5") {
+        if matches!(start.as_str(), "0f" | "0f38" | "0f3a") {
             (0..=0xFFu8).for_each(|byte| opcodes(chain, format!("{start}{byte:02x}"), all));
         } else {
             all.push(format!("{chain}{start}"));
@@ -614,7 +613,7 @@ fn the_executions_of_the_entry_lines_add_up_to_those_of_the_run() {
 /// no execution is missing from the lines.
 #[test]
 fn an_entry_cut_short_is_a_line_of_another_kind() {
-    // 750 executions for 12,237 entries: each worker is stopped on one
+    // 750 executions for 3,057 entries: each worker is stopped on one
     let (host, _, [finished, unfinished]) = entry_lines("tunnel-entry-cut", &["--max-insn", "250"]);
     assert_eq!(unfinished.len(), 3, "{unfinished:?}");
     let executions = |lines: &[(String, u64)]| lines.iter().map(|(_, executions)| executions).sum::<u64>();

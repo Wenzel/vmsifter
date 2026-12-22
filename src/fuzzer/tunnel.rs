@@ -47,15 +47,16 @@ pub fn partition(nb_parts: usize, start: u8, end: u8) -> io::Result<Vec<(u8, u8)
 }
 
 /// How many opcodes start with `start` in at most `room` bytes: 1 unless the manual says
-/// `start` is not an opcode alone, the opcode is then the byte behind it. The two-byte and
-/// three-byte maps, EVEX, XOP, VEX, the x87.
+/// `start` is not an opcode alone, the opcode is then the byte behind it: the two-byte and
+/// three-byte maps.
 /// Only where the list is cut: a byte missing here is one long entry, nothing is left out of
-/// the search, and a byte that should not be here is 256 short ones.
+/// the search. Not VEX, EVEX, XOP nor the x87: an entry is a search with no previous result,
+/// and behind those each of the 256 would walk what one search skips.
 fn nb_opcodes(start: &[u8], room: usize) -> u64 {
     match start {
         _ if start.len() >= room => 1,
         [0x0F] => 254 + 2 * nb_opcodes(&[0x0F, 0x38], room),
-        [0x0F, 0x38 | 0x3A] | [0x62 | 0x8F | 0xC4 | 0xC5 | 0xD8..=0xDF] => 256,
+        [0x0F, 0x38 | 0x3A] => 256,
         _ => 1,
     }
 }
@@ -1000,9 +1001,8 @@ mod tests {
         buf[..len].to_vec()
     }
 
-    /// The opcodes behind a chain, 32-bit: 245 first bytes, 766 opcodes behind `0f` instead
-    /// of it, 256 behind each of the 12 other escapes.
-    const OPCODES: u64 = 245 + 765 + 12 * 255;
+    /// The opcodes behind a chain, 32-bit: 245 first bytes, 766 opcodes behind `0f` instead of it.
+    const OPCODES: u64 = 245 + 765;
 
     /// The list of issue #10, 32-bit: `00 01 ... 25 27 ... ff | 26 00 26 01 ... 26 ff | 2e 00 ... | 26 26 00 ...`,
     /// where an escape is each of the opcodes behind it: `0e | 0f 00 ... 0f 37 | 0f 38 00 ... 0f 38 ff | 0f 39 ...`
@@ -1042,12 +1042,6 @@ mod tests {
         ] {
             assert_eq!(entry(&entries, n), expected, "entry {n}");
         }
-        // the x87, VEX: the byte behind them
-        let entries = Entries::new(&config()).unwrap();
-        let d8 = 0xD8 - 8 + 765 + 4 * 255;
-        assert_eq!(entry(&entries, d8 - 1), [0xD7]);
-        assert_eq!(entry(&entries, d8), [0xD8, 0x00]);
-        assert_eq!(entry(&entries, d8 + 256), [0xD9, 0x00]);
     }
 
     /// An opcode is not cut further than the buffer goes behind the longest chains.
@@ -1062,10 +1056,10 @@ mod tests {
         assert_eq!(entry(&entries, 0x0F), [0x0F]);
         // 2 bytes behind the chains of 1: nothing behind 0f 38, and the same without a chain
         let entries = sized("3", "1");
-        assert_eq!(entries.count(), Some(12 * (245 + 13 * 255)));
+        assert_eq!(entries.count(), Some(12 * (245 + 255)));
         assert_eq!(entry(&entries, 0x0F + 0x38), [0x0F, 0x38]);
         assert_eq!(entry(&entries, 0x0F + 0x39), [0x0F, 0x39]);
-        assert_eq!(entry(&entries, 245 + 13 * 255 + 0x0F), [0x26, 0x0F, 0x00]);
+        assert_eq!(entry(&entries, 245 + 255 + 0x0F), [0x26, 0x0F, 0x00]);
     }
 
     /// The list does not depend on how the prefixes were given: unsorted, or one of them twice.

@@ -140,7 +140,7 @@ See the [configuration reference](docs/source/reference/configuration.md).
 The default fuzzer, `TUNNEL`, searches the instruction space byte by byte. The search is a
 list of entries that all workers take from: an entry is `--min-prefix-count` to
 `--max-prefix-count` prefixes followed by one opcode (`01`, `26 01`; behind an escape byte
-of the manual, the opcode goes on: `0f a2`, `0f 38 00`, `c4 e2`), and a worker
+of the manual, the opcode goes on: `0f a2`, `0f 38 00`), and a worker
 searches every instruction starting with its entry before it takes the next one. The results
 do not depend on the number of workers: same rows, in another order and in other files (see
 [Comparing results](#comparing-results)). More jobs than entries is fine. A prefix alone and

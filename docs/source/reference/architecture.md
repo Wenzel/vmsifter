@@ -97,13 +97,13 @@ The primary fuzzing algorithm. Systematically explores the x86 instruction space
 The search is shared between the workers as a list of **entries** (`tunnel::Entries`):
 
 - **Entry**: a chain of `min_prefix_count` to `max_prefix_count` prefixes, followed by an opcode, one byte that is not a prefix: `01`, `26 01`, `26 26 01`. A prefix alone is never an entry
-- **Escapes**: the manual says of some bytes that they are not an opcode alone (`tunnel::nb_opcodes()`). Such a byte is not an entry: each byte behind it is, so that no worker searches a whole opcode map alone. `0f` is `0f 00` to `0f ff` (254 entries), where `0f 38` and `0f 3a` are cut again (256 entries each); `62` (EVEX), `8f` (XOP), `c4`, `c5` (VEX) and `d8` to `df` (x87) are 256 entries each. The manual only says where the list is cut, not what is run: every instruction starts with one entry, but an escape with nothing behind it (`0f` alone), which is not run. No entry is cut further than the buffer goes behind the longest chains
+- **Escapes**: the manual says of some bytes that they are not an opcode alone (`tunnel::nb_opcodes()`). Such a byte is not an entry: each byte behind it is, so that no worker searches a whole opcode map alone. `0f` is `0f 00` to `0f ff` (254 entries), where `0f 38` and `0f 3a` are cut again (256 entries each). The manual only says where the list is cut, not what is run: every instruction starts with one entry, but an escape with nothing behind it (`0f` alone), which is not run. No entry is cut further than the buffer goes behind the longest chains. VEX, EVEX, XOP and the x87 are not cut: an entry is a search with no previous result, and behind those bytes each of the 256 entries would walk what one search skips
 - **Order**: shorter chains first, then chains in the order of their bytes, then opcodes in ascending order. The prefixes are those worker 0 found (see [Prefix discovery](#prefix-discovery-fuzzerprefixesrs)), or those of `x86.prefix` when it is given, sorted
 
   ```
-  max 0:    00 ... 0e 0f 00 ... 0f 37 0f 38 00 ... 25 27 ... ff 4,070 entries (32-bit)
-  max 1:    00 01 ... ff | 26 00 26 01 ... 26 ff | 2e 00 ...    48,840 entries
-  max 2:    ... | 26 26 00 ...                                  541,310 entries
+  max 0:    00 ... 0e 0f 00 ... 0f 37 0f 38 00 ... 25 27 ... ff 1,010 entries (32-bit)
+  max 1:    00 01 ... ff | 26 00 26 01 ... 26 ff | 2e 00 ...    12,120 entries
+  max 2:    ... | 26 26 00 ...                                  134,330 entries
   ```
 
 - **No stored list**: entry `n` is computed from `n`, the opcodes and the prefixes. The workers share one `tunnel::Entries` (an `Arc` created by `main`), that is the number of the next entry to take, the count of the entries searched to their end and, behind a lock taken once per entry, the prefixes and the opcodes (those worker 0 has told so far during the [prefix discovery](#prefix-discovery-fuzzerprefixesrs)) with the condition variable the waiting workers are woken by
